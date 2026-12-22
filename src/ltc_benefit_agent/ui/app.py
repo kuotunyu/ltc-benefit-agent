@@ -8,7 +8,12 @@ from uuid import uuid4
 
 import gradio as gr
 
-from .controller import GradioController, UiResponse, provider_choices
+from .controller import (
+    DemoLimitReached,
+    GradioController,
+    UiResponse,
+    provider_choices,
+)
 
 
 CSS = """
@@ -527,6 +532,7 @@ HOW_TO = """
   </ol>
   <p class="cms-help">CMS 是照管中心評估後核定的長照需要等級（第 2–8 級）；尚未評估就直接回答「不知道」，系統不會替你猜級。</p>
   <p class="privacy-line"><strong>請勿輸入</strong>姓名、身分證、電話或地址；正式結果仍以照管中心為準。</p>
+  <p class="privacy-line">線上版會把你輸入的內容送到 <strong>Google Gemini API</strong> 產生回覆。程式不會把內容寫入檔案，對話只暫存在伺服器記憶體：按「重新評估另一位家人」會清除；直接關閉分頁不會立刻清除，最晚在服務重啟時消失。</p>
 </div>
 """
 
@@ -593,28 +599,41 @@ def _updates(response: UiResponse):
     )
 
 
+def _refused(limit: DemoLimitReached):
+    """只跳出提示，不更新任何元件；已輸入的文字、對話與待核准報告都留著。"""
+
+    gr.Warning(str(limit), duration=None, title="這次沒有送出")
+    return gr.skip()
+
+
 def build_demo(controller: GradioController | None = None) -> gr.Blocks:
     controller = controller or GradioController()
     choices = provider_choices()
     default_provider = choices[0][1]
 
     def submit_message(text, history, provider, compare_legacy, session_id):
-        response = controller.submit(
-            session_id=session_id,
-            provider_value=provider,
-            compare_legacy=compare_legacy,
-            text=text,
-            history=history,
-        )
+        try:
+            response = controller.submit(
+                session_id=session_id,
+                provider_value=provider,
+                compare_legacy=compare_legacy,
+                text=text,
+                history=history,
+            )
+        except DemoLimitReached as limit:
+            return _refused(limit)
         return ("", "", *_updates(response))
 
     def decide_report(decision: str, history, provider, session_id):
-        response = controller.decide(
-            session_id=session_id,
-            provider_value=provider,
-            decision=decision,
-            history=history,
-        )
+        try:
+            response = controller.decide(
+                session_id=session_id,
+                provider_value=provider,
+                decision=decision,
+                history=history,
+            )
+        except DemoLimitReached as limit:
+            return _refused(limit)
         return _updates(response)
 
     def approve_report(history, provider, session_id):
@@ -623,8 +642,15 @@ def build_demo(controller: GradioController | None = None) -> gr.Blocks:
     def reject_report(history, provider, session_id):
         return decide_report("reject", history, provider, session_id)
 
+    def forget_session(session_id):
+        # 不直接把 controller.clear 交給 State：Gradio 每次載入頁面都會 deepcopy
+        # 元件設定，會連 controller 裡所有人的對話一起複製。
+        controller.clear(session_id)
+
     def clear_session(session_id):
         controller.clear(session_id)
+        # 最後一項換新的 session id，重新計算保留時間；連線中斷過的分頁沿用舊的那份，
+        # 新對話會馬上又被清掉。
         return (
             [],
             "",
@@ -636,6 +662,7 @@ def build_demo(controller: GradioController | None = None) -> gr.Blocks:
             gr.update(visible=True),
             gr.update(visible=False),
             gr.update(visible=False),
+            uuid4().hex,
         )
 
     with gr.Blocks(
@@ -644,7 +671,12 @@ def build_demo(controller: GradioController | None = None) -> gr.Blocks:
     ) as demo:
         # request.session_hash 在部分 Space SSR 事件間可能不一致；State 的 callable
         # 會為每個瀏覽器 session 建立穩定且不可猜測的 thread id。
-        session_id = gr.State(lambda: uuid4().hex)
+        # 分頁關閉或連線中斷，且離載入頁面滿一小時後，Gradio 會刪除這個 State，訪客就拿不回
+        # 原本的對話；forget_session 讓 controller 同時清掉那一份。不設 time_to_live：
+        # 它從載入頁面起算，會清掉還在使用的對話。
+        session_id = gr.State(
+            lambda: uuid4().hex, delete_callback=forget_session
+        )
         gr.HTML(HEADER, elem_classes="header-wrap")
         with gr.Column(elem_classes=["app-shell", "main-surface"]):
             with gr.Column(visible=True, elem_id="onboarding-section") as onboarding_section:
@@ -832,7 +864,7 @@ def build_demo(controller: GradioController | None = None) -> gr.Blocks:
         clear.click(
             clear_session,
             inputs=[session_id],
-            outputs=decision_outputs,
+            outputs=[*decision_outputs, session_id],
             queue=False,
         )
     return demo
@@ -862,7 +894,13 @@ def main() -> None:
     port = configured_port()
     ensure_port_available(host, port)
     build_demo().queue().launch(
-        server_name=host, server_port=port, css=CSS, footer_links=[]
+        server_name=host,
+        server_port=port,
+        css=CSS,
+        footer_links=[],
+        run_history=False,
+        max_file_size=1,
+        state_session_capacity=1_000,
     )
 
 

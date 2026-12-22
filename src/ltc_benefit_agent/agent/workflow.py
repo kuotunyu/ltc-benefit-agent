@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from langchain.agents.middleware import (
     AgentMiddleware,
+    ModelCallLimitMiddleware,
     ModelRequest,
     hook_config,
 )
@@ -38,6 +39,14 @@ class _WorkflowStage(StrEnum):
 
 
 _MAX_NUDGES_PER_INVOCATION = 3
+
+# 測試裡最長的正常一輪會呼叫模型 5 次（四個步驟，加上中途停住後的續跑）。
+# 上限取兩倍，正常流程碰不到，只擋住模型反覆呼叫工具卻不收尾的情況。
+MAX_MODEL_CALLS_PER_TURN = 10
+MODEL_CALL_LIMIT_MESSAGE = (
+    "這一輪的處理次數已到上限，先停在這裡；你剛才提供的資料都還在。"
+    "請補充缺少的資料，或換個說法再送出一次。"
+)
 
 # UI 只用此指令表示「現制主報告另附歷史快照比較」。字串刻意不含
 # LEGACY_2022／2022／舊制，避免 intake 將比較意圖誤判為切換主規則版本。
@@ -388,4 +397,22 @@ class WorkflowContinuationMiddleware(AgentMiddleware):
         }
 
 
-__all__ = ["WorkflowContinuationMiddleware", "WorkflowGuardState"]
+class TurnModelCallLimitMiddleware(ModelCallLimitMiddleware):
+    """單輪呼叫模型到上限時，用中文說明並結束這一輪，不丟出例外。"""
+
+    def __init__(self) -> None:
+        super().__init__(run_limit=MAX_MODEL_CALLS_PER_TURN, exit_behavior="end")
+
+    @hook_config(can_jump_to=["end"])
+    def before_model(self, state: Any, runtime: Any) -> dict[str, Any] | None:
+        update = super().before_model(state, runtime)
+        if update is not None:
+            update["messages"] = [AIMessage(content=MODEL_CALL_LIMIT_MESSAGE)]
+        return update
+
+
+__all__ = [
+    "TurnModelCallLimitMiddleware",
+    "WorkflowContinuationMiddleware",
+    "WorkflowGuardState",
+]

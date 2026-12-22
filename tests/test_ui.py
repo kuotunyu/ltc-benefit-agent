@@ -1,17 +1,22 @@
 from __future__ import annotations
 
+import math
+import runpy
 import socket
 import subprocess
 import tomllib
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
 import gradio as gr
 import pytest
+from gradio.state_holder import StateHolder
 from langchain_core.messages import AIMessage
 
 from ltc_benefit_agent.agent.config import AgentProvider
 from ltc_benefit_agent.agent.service import AgentTurnResult
+from ltc_benefit_agent.ui import app as ui_app
 from ltc_benefit_agent.ui.app import (
     CONVERSATION_GUIDE,
     CSS,
@@ -22,6 +27,10 @@ from ltc_benefit_agent.ui.app import (
     ensure_port_available,
 )
 from ltc_benefit_agent.ui.controller import (
+    MAX_MESSAGE_CHARACTERS,
+    MAX_SESSIONS,
+    MAX_TURNS_PER_SESSION,
+    DemoLimitReached,
     GradioController,
     UiResponse,
     available_providers,
@@ -175,6 +184,327 @@ def test_space_only_exposes_cloud_provider(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setenv("SPACE_ID", "owner/demo")
     assert available_providers() == (AgentProvider.GEMINI,)
     assert provider_choices() == [("雲端模式", "gemini")]
+
+
+class DemoHarness:
+    """記下建立過的 service，並用假時鐘推進時間。"""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.services: list[FakeService] = []
+        self.controller = GradioController(
+            service_factory=self._create,  # type: ignore[arg-type]
+            clock=lambda: self.now,
+        )
+
+    def _create(self, provider: AgentProvider) -> FakeService:
+        del provider
+        self.services.append(FakeService())
+        return self.services[-1]
+
+    def submit(self, session_id: str = "session-a", text: str = "資料已齊。") -> UiResponse:
+        return self.controller.submit(
+            session_id=session_id,
+            provider_value="gemini",
+            compare_legacy=False,
+            text=text,
+            history=[],
+        )
+
+    def decide(
+        self, session_id: str = "session-a", decision: str = "approve"
+    ) -> UiResponse:
+        return self.controller.decide(
+            session_id=session_id,
+            provider_value="gemini",
+            decision=decision,
+            history=[],
+        )
+
+
+def test_space_rejects_long_message_before_creating_a_service(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SPACE_ID", "owner/demo")
+    demo = DemoHarness()
+
+    with pytest.raises(DemoLimitReached, match="1,000 字"):
+        demo.submit(text="長" * (MAX_MESSAGE_CHARACTERS + 1))
+    assert demo.services == []
+
+    demo.submit(text="長" * MAX_MESSAGE_CHARACTERS)
+    assert len(demo.services[0].messages) == 1
+
+
+def test_space_hourly_limit_counts_decisions_and_keeps_pending_report(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SPACE_ID", "owner/demo")
+    monkeypatch.setenv("LTC_DEMO_HOURLY_TURNS", "3")
+    demo = DemoHarness()
+    pending = demo.submit("session-a")
+    demo.submit("session-b")
+    demo.decide("session-b")
+
+    demo.now = 3_599
+    with pytest.raises(DemoLimitReached, match="一小時內"):
+        demo.decide("session-a")
+    with pytest.raises(DemoLimitReached, match="一小時內"):
+        demo.submit("session-c")
+    assert len(demo.services) == 2
+    assert demo.services[0].decisions == []
+
+    # 滑動視窗過去後，同一個 service 仍可核准原本的草稿。
+    demo.now = 3_600
+    assert demo.decide("session-a").preview == pending.preview
+    assert demo.services[0].decisions == ["session-a:approve"]
+    assert len(demo.services) == 2
+
+
+def test_space_daily_limit_uses_a_sliding_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SPACE_ID", "owner/demo")
+    monkeypatch.setenv("LTC_DEMO_DAILY_TURNS", "2")
+    demo = DemoHarness()
+    demo.submit()
+    demo.now = 7_200
+    demo.submit()
+
+    demo.now = 86_399
+    with pytest.raises(DemoLimitReached, match="24 小時內"):
+        demo.submit()
+    demo.now = 86_400
+    demo.submit()
+    with pytest.raises(DemoLimitReached, match="24 小時內"):
+        demo.submit()
+    assert len(demo.services[0].messages) == 3
+
+
+@pytest.mark.parametrize("raw", [None, "", "0", "-5", "abc", "1.5", "inf"])
+def test_space_limits_fall_back_to_defaults(
+    monkeypatch: pytest.MonkeyPatch, raw: str | None
+) -> None:
+    monkeypatch.setenv("SPACE_ID", "owner/demo")
+    for name in ("LTC_DEMO_HOURLY_TURNS", "LTC_DEMO_DAILY_TURNS"):
+        if raw is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, raw)
+    demo = DemoHarness()
+    # 每段對話另有上限，所以輪流用不同的對話。
+    names = (f"session-{index % 10}" for index in range(1_000))
+
+    for hour, turns in enumerate((60, 60, 60, 20)):
+        demo.now = hour * 3_600
+        for _ in range(turns):
+            demo.submit(next(names))
+        with pytest.raises(
+            DemoLimitReached, match="一小時內" if turns == 60 else "24 小時內"
+        ):
+            demo.submit("session-new")
+    assert sum(len(service.messages) for service in demo.services) == 200
+
+
+def test_limits_do_not_apply_outside_a_space(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("SPACE_ID", raising=False)
+    monkeypatch.setenv("LTC_DEMO_HOURLY_TURNS", "1")
+    monkeypatch.setenv("LTC_DEMO_DAILY_TURNS", "1")
+    demo = DemoHarness()
+    for _ in range(3):
+        demo.submit(text="長" * (MAX_MESSAGE_CHARACTERS + 1))
+    assert len(demo.services[0].messages) == 3
+
+
+def test_refused_turn_shows_a_notice_and_leaves_the_page_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SPACE_ID", "owner/demo")
+    monkeypatch.setenv("LTC_DEMO_HOURLY_TURNS", "1")
+    notices: list[str] = []
+    monkeypatch.setattr(gr, "Warning", lambda message, **_: notices.append(message))
+    demo = DemoHarness()
+    handlers = {fn.name: fn.fn for fn in build_demo(demo.controller).fns.values()}
+
+    accepted = handlers["submit_message"]("資料已齊。", [], "gemini", False, "session-a")
+    assert accepted[:2] == ("", "")
+    history = accepted[2]
+    # 單一 gr.skip() 代表所有輸出元件都不更新。
+    assert (
+        handlers["submit_message"]("補充資料", history, "gemini", False, "session-a")
+        == gr.skip()
+    )
+    assert handlers["approve_report"](history, "gemini", "session-a") == gr.skip()
+    assert len(notices) == 2
+    assert all("一小時內的使用次數已達上限" in notice for notice in notices)
+
+
+def test_one_conversation_is_capped_but_its_draft_can_still_be_approved(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SPACE_ID", "owner/demo")
+    demo = DemoHarness()
+    demo.submit()
+    demo.decide(decision="reject")
+    for _ in range(MAX_TURNS_PER_SESSION - 2):
+        demo.submit()
+
+    with pytest.raises(DemoLimitReached, match="一段對話最多"):
+        demo.submit()
+    with pytest.raises(DemoLimitReached, match="一段對話最多"):
+        demo.decide(decision="reject")
+    demo.decide(decision="approve")
+    assert demo.services[0].decisions == ["session-a:reject", "session-a:approve"]
+
+    # 被擋下的兩次不計入共用次數：60 次裡用了 31 次，另一段對話還能用 29 次。
+    for _ in range(29):
+        demo.submit("session-b")
+    with pytest.raises(DemoLimitReached, match="一小時內"):
+        demo.submit("session-c")
+
+
+def test_conversation_lost_on_the_server_is_reported_without_counting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SPACE_ID", "owner/demo")
+    monkeypatch.setenv("LTC_DEMO_HOURLY_TURNS", "2")
+    demo = DemoHarness()
+    history = demo.submit("session-a").history
+    demo.controller.clear("session-a")
+
+    for call in (
+        lambda: demo.decide("session-a"),
+        lambda: demo.controller.submit(
+            session_id="session-a",
+            provider_value="gemini",
+            compare_legacy=False,
+            text="補充資料",
+            history=history,
+        ),
+    ):
+        with pytest.raises(DemoLimitReached, match="已經清除"):
+            call()
+    assert len(demo.services) == 1
+
+    # 沒有計次，所以還剩一次可以重新開始。
+    demo.submit("session-a")
+    assert len(demo.services) == 2
+
+
+def test_closed_tab_clears_the_conversation_an_hour_after_page_load() -> None:
+    demo = DemoHarness()
+    blocks = build_demo(demo.controller)
+    state = next(
+        block for block in blocks.blocks.values() if isinstance(block, gr.State)
+    )
+    # 分頁還開著時不能過期。
+    assert state.time_to_live == math.inf
+    # Gradio 只會讓「被事件寫入過」的 State 過期；這裡靠載入頁面時寫入。
+    assert any(
+        [output._id for output in fn.outputs] == [state._id]
+        and any(event == "load" for _, event in fn.targets)
+        for fn in blocks.fns.values()
+    )
+
+    holder = StateHolder()
+    holder.set_blocks(blocks)
+    tab = holder["browser-tab"]
+    tab[state._id] = "session-a"
+    demo.submit("session-a")
+    loaded_long_ago = (math.inf, datetime.now() - timedelta(seconds=3_601))
+
+    tab.is_closed = True
+    holder.delete_all_expired_state()
+    demo.submit("session-a")
+    assert len(demo.services) == 1
+
+    tab.is_closed = False
+    tab._state_ttl[state._id] = loaded_long_ago
+    holder.delete_all_expired_state()
+    demo.submit("session-a")
+    assert len(demo.services) == 1
+
+    tab.is_closed = True
+    holder.delete_all_expired_state()
+    demo.submit("session-a")
+    assert len(demo.services) == 2
+
+
+def test_restart_after_a_dropped_connection_keeps_the_new_conversation() -> None:
+    demo = DemoHarness()
+    blocks = build_demo(demo.controller)
+    state = next(
+        block for block in blocks.blocks.values() if isinstance(block, gr.State)
+    )
+    restart = next(fn for fn in blocks.fns.values() if fn.name == "clear_session")
+    holder = StateHolder()
+    holder.set_blocks(blocks)
+    tab = holder["browser-tab"]
+    tab[state._id] = "session-a"
+    demo.submit("session-a")
+
+    # 連線中斷過，而且離載入頁面已超過一小時；Gradio 不會再把這個分頁視為開著。
+    tab.is_closed = True
+    tab._state_ttl[state._id] = (
+        math.inf,
+        datetime.now() - timedelta(seconds=3_601),
+    )
+    holder.delete_all_expired_state()
+
+    values = restart.fn(tab[state._id])
+    outputs = [output._id for output in restart.outputs]
+    assert len(values) == len(outputs)
+    tab[state._id] = dict(zip(outputs, values, strict=True))[state._id]
+    restarted = tab[state._id]
+    demo.submit(restarted)
+    holder.delete_all_expired_state()
+
+    assert tab[state._id] == restarted
+    demo.submit(restarted)
+    assert len(demo.services) == 2
+
+
+def test_least_recently_used_session_is_evicted_above_the_cap() -> None:
+    demo = DemoHarness()
+    for index in range(MAX_SESSIONS):
+        demo.submit(f"session-{index}")
+    demo.submit("session-0")
+    assert len(demo.services) == MAX_SESSIONS
+
+    demo.submit("session-new")
+    demo.submit("session-0")
+    assert len(demo.services) == MAX_SESSIONS + 1
+    demo.submit("session-1")
+    assert len(demo.services) == MAX_SESSIONS + 2
+
+
+@pytest.mark.parametrize("entrypoint", ["app.py", "main"])
+def test_launch_keeps_no_run_history_and_refuses_uploads(
+    monkeypatch: pytest.MonkeyPatch, entrypoint: str
+) -> None:
+    launches: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        gr.Blocks, "launch", lambda self, **options: launches.append(options)
+    )
+    monkeypatch.setattr(ui_app, "ensure_port_available", lambda host, port: None)
+    if entrypoint == "main":
+        ui_app.main()
+    else:
+        runpy.run_path(str(ROOT / entrypoint), run_name="__main__")
+
+    assert len(launches) == 1
+    assert launches[0]["run_history"] is False
+    assert launches[0]["max_file_size"] == 1
+    # Gradio 的 session 要比對話上限多，才不會先忘記對話的識別碼。
+    assert launches[0]["state_session_capacity"] > MAX_SESSIONS
+
+
+def test_page_and_readme_disclose_where_input_goes() -> None:
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    for text in (HOW_TO, readme):
+        assert "Google Gemini API" in text
+        assert "不會把內容寫入檔案" in text
+        assert "最晚在服務重啟時消失" in text
 
 
 def test_space_metadata_and_install_entrypoint_are_complete() -> None:

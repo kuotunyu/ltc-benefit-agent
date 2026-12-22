@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import re
+import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from threading import Lock
@@ -19,6 +21,17 @@ from ltc_benefit_agent.agent.workflow import (
 
 ChatHistory = list[dict[str, object]]
 ServiceFactory = Callable[[AgentProvider], BenefitAgentService]
+
+# 只在 Space 上生效：公開示範用的是擁有者的 API key，次數由所有訪客共用。
+MAX_MESSAGE_CHARACTERS = 1_000
+DEFAULT_HOURLY_TURNS = 60
+DEFAULT_DAILY_TURNS = 200
+# 每次呼叫模型都帶整段對話；不限制的話，同一段對話越長，每次費用越高。
+MAX_TURNS_PER_SESSION = 30
+_HOUR_SECONDS = 60 * 60
+_DAY_SECONDS = 24 * _HOUR_SECONDS
+# 同時保留在記憶體的對話數；超過時先清掉最久沒使用的。
+MAX_SESSIONS = 200
 
 _AGE_PATTERN = re.compile(r"(?<!\d)(\d{1,3})\s*歲")
 _MULTIPLE_PEOPLE_PATTERN = re.compile(
@@ -113,6 +126,20 @@ def _empty_reply_guidance(current_text: str, history: ChatHistory) -> str:
     )
 
 
+class DemoLimitReached(Exception):
+    """公開示範拒絕這次操作；訊息可以直接顯示給使用者。"""
+
+
+def _turn_limit(variable: str, default: int) -> int:
+    """讀取次數上限；沒設定、不是整數或小於 1 時用預設值，不會變成無上限。"""
+
+    try:
+        value = int(os.getenv(variable, ""))
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
 @dataclass(frozen=True, slots=True)
 class UiResponse:
     history: ChatHistory
@@ -127,6 +154,7 @@ class UiResponse:
 class _Session:
     provider: AgentProvider
     service: BenefitAgentService
+    turns: int = 0
 
 
 def _default_service_factory(provider: AgentProvider) -> BenefitAgentService:
@@ -170,24 +198,88 @@ def _report_panels(markdown: str | None) -> tuple[str, str, str]:
 
 
 class GradioController:
-    def __init__(self, service_factory: ServiceFactory | None = None) -> None:
+    def __init__(
+        self,
+        service_factory: ServiceFactory | None = None,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._service_factory = service_factory or _default_service_factory
         self._sessions: dict[str, _Session] = {}
+        self._clock = clock
+        self._turn_times: deque[float] = deque()
         self._lock = Lock()
 
+    def _count_turn(self) -> None:
+        """計入一次會用到模型的操作，超過上限就拒絕；呼叫前要先拿到鎖。"""
+
+        if not os.getenv("SPACE_ID"):
+            return
+        now = self._clock()
+        while self._turn_times and now - self._turn_times[0] >= _DAY_SECONDS:
+            self._turn_times.popleft()
+        if len(self._turn_times) >= _turn_limit(
+            "LTC_DEMO_DAILY_TURNS", DEFAULT_DAILY_TURNS
+        ):
+            raise DemoLimitReached(
+                "這個公開示範 24 小時內的使用次數已達上限，請明天再試。"
+                "畫面上的對話和報告草稿都沒有變動。"
+            )
+        used_this_hour = sum(now - used < _HOUR_SECONDS for used in self._turn_times)
+        if used_this_hour >= _turn_limit("LTC_DEMO_HOURLY_TURNS", DEFAULT_HOURLY_TURNS):
+            raise DemoLimitReached(
+                "這個公開示範一小時內的使用次數已達上限，請過一段時間再試。"
+                "畫面上的對話和報告草稿都沒有變動。"
+            )
+        self._turn_times.append(now)
+
     def _get_service(
-        self, session_id: str, provider: AgentProvider
+        self,
+        session_id: str,
+        provider: AgentProvider,
+        *,
+        started: bool,
+        capped: bool,
     ) -> tuple[BenefitAgentService, bool]:
+        """取得這段對話的 service。
+
+        started 表示畫面上已經有對話；capped 表示這次操作計入每段對話的上限。
+        """
+
         if not session_id:
             raise ValueError("無法取得介面 session id")
         if provider not in available_providers():
             raise ValueError("此執行環境不允許所選 provider")
         with self._lock:
             current = self._sessions.get(session_id)
+            if current is None and started:
+                # 服務重啟或對話被擠掉後，畫面還在但模型已經沒有先前的內容。
+                raise DemoLimitReached(
+                    "這段對話在伺服器上已經清除，沒辦法接著處理。"
+                    "請按「重新評估另一位家人」重新開始。"
+                )
             changed = current is not None and current.provider is not provider
+            if (
+                os.getenv("SPACE_ID")
+                and capped
+                and current is not None
+                and not changed
+                and current.turns >= MAX_TURNS_PER_SESSION
+            ):
+                raise DemoLimitReached(
+                    f"公開示範的一段對話最多送出或退回 {MAX_TURNS_PER_SESSION} 次，"
+                    "這段已經用完。已完成的報告草稿仍可核准；要繼續評估，"
+                    "請按「重新評估另一位家人」開始新的對話。"
+                )
+            self._count_turn()
             if current is None or changed:
                 current = _Session(provider, self._service_factory(provider))
-                self._sessions[session_id] = current
+            current.turns += capped
+            # 重新放到最後面，字典順序就是「最久沒使用」到「最近使用」。
+            self._sessions.pop(session_id, None)
+            self._sessions[session_id] = current
+            while len(self._sessions) > MAX_SESSIONS:
+                self._sessions.pop(next(iter(self._sessions)))
         return current.service, changed
 
     def submit(
@@ -202,9 +294,16 @@ class GradioController:
         cleaned = text.strip()
         if not cleaned:
             raise ValueError("請先輸入家人的情況")
+        if os.getenv("SPACE_ID") and len(cleaned) > MAX_MESSAGE_CHARACTERS:
+            raise DemoLimitReached(
+                f"一次最多 {MAX_MESSAGE_CHARACTERS:,} 字，這次有 {len(cleaned):,} 字，"
+                "請刪短後再送出。"
+            )
         provider = AgentProvider(provider_value)
-        service, changed = self._get_service(session_id, provider)
         next_history = _normalize_history(history)
+        service, changed = self._get_service(
+            session_id, provider, started=bool(next_history), capped=True
+        )
         if changed:
             next_history = []
             next_history.append(
@@ -257,7 +356,9 @@ class GradioController:
         history: ChatHistory | None,
     ) -> UiResponse:
         provider = AgentProvider(provider_value)
-        service, changed = self._get_service(session_id, provider)
+        service, changed = self._get_service(
+            session_id, provider, started=True, capped=decision != "approve"
+        )
         if changed:
             raise ValueError("模型模式已切換，原草稿不能在新 session 核准")
         next_history = _normalize_history(history)
