@@ -1,6 +1,6 @@
 """在模型提早停止時，有限度地推動既定報告流程。
 
-本 middleware 不解析使用者敘述、不補參數，也不判斷資格或金額。它只根據
+本 middleware 不判斷資格或金額，也不自己解讀使用者敘述（由 intake.py 負責）。它只根據
 同一輪中已成功完成的確定性工具，提醒模型執行下一個既定步驟。
 """
 
@@ -20,7 +20,12 @@ from langchain.agents.middleware import (
 from langchain.agents.middleware.types import AgentState
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 
-from .intake import explicit_cms_intent
+from .intake import (
+    CURRENT_WITH_HISTORICAL_COMPARISON_DIRECTIVE,
+    explicit_cms_intent,
+    legacy_comparison_intent,
+    missing_information_followup,
+)
 
 
 class WorkflowGuardState(AgentState):
@@ -43,16 +48,9 @@ _MAX_NUDGES_PER_INVOCATION = 3
 # 測試裡最長的正常一輪會呼叫模型 5 次（四個步驟，加上中途停住後的續跑）。
 # 上限取兩倍，正常流程碰不到，只擋住模型反覆呼叫工具卻不收尾的情況。
 MAX_MODEL_CALLS_PER_TURN = 10
+_MODEL_CALL_LIMIT_NOTICE = "這一輪的處理次數已到上限，先停在這裡；你剛才提供的資料都還在。"
 MODEL_CALL_LIMIT_MESSAGE = (
-    "這一輪的處理次數已到上限，先停在這裡；你剛才提供的資料都還在。"
-    "請補充缺少的資料，或換個說法再送出一次。"
-)
-
-# UI 只用此指令表示「現制主報告另附歷史快照比較」。字串刻意不含
-# LEGACY_2022／2022／舊制，避免 intake 將比較意圖誤判為切換主規則版本。
-CURRENT_WITH_HISTORICAL_COMPARISON_DIRECTIVE = (
-    "[INTERFACE_COMPARE_HISTORICAL_SNAPSHOT=true; "
-    "PRIMARY_RULE=CURRENT_2026_07]"
+    f"{_MODEL_CALL_LIMIT_NOTICE}請補充缺少的資料，或換個說法再送出一次。"
 )
 
 _STAGE_PROMPTS = {
@@ -140,19 +138,7 @@ def _latest_tool_message(
 
 
 def _explicit_compare_legacy(messages: list[BaseMessage]) -> bool:
-    for message in reversed(messages):
-        if not isinstance(message, HumanMessage):
-            continue
-        text = _message_text(message)
-        return (
-            CURRENT_WITH_HISTORICAL_COMPARISON_DIRECTIVE in text
-            or "LEGACY_2022" in text
-            or (
-                "2022" in text
-                and any(keyword in text for keyword in ("比較", "並列"))
-            )
-        )
-    return False
+    return bool(legacy_comparison_intent(messages))
 
 
 def _human_provided_explicit_cms(messages: list[BaseMessage]) -> bool:
@@ -252,8 +238,13 @@ def _next_stage(
     response_text = _message_text(latest_response)
     if any(message.name == "publish_report" for message in successful):
         return None
-    if "rejected the tool call for `publish_report`" in response_text:
-        return None
+    if any(
+        isinstance(message, ToolMessage)
+        and message.name == "publish_report"
+        and message.status == "error"
+        for message in _current_turn(messages)
+    ):
+        return None  # 草稿已被退回，等使用者說要改什麼
     for message in reversed(successful):
         if message.name == "build_report_draft":
             return _WorkflowStage.DRAFT_READY, _STAGE_PROMPTS[_WorkflowStage.DRAFT_READY]
@@ -407,7 +398,14 @@ class TurnModelCallLimitMiddleware(ModelCallLimitMiddleware):
     def before_model(self, state: Any, runtime: Any) -> dict[str, Any] | None:
         update = super().before_model(state, runtime)
         if update is not None:
-            update["messages"] = [AIMessage(content=MODEL_CALL_LIMIT_MESSAGE)]
+            followup = missing_information_followup(state)
+            update["messages"] = [
+                AIMessage(
+                    content=f"{_MODEL_CALL_LIMIT_NOTICE}{followup}"
+                    if followup
+                    else MODEL_CALL_LIMIT_MESSAGE
+                )
+            ]
         return update
 
 

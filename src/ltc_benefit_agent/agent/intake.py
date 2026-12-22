@@ -1,8 +1,9 @@
 """跨輪保留使用者明確提供的必要欄位，並守住工具執行順序。
 
-這個 middleware 只用保守的 literal parser 保存計算必要欄位，不推論資格、
-CMS 或金額。模型若在已有多個明確欄位時仍漏掉第一個資格工具，最多只會被
-要求重試一次；真正的 tool call 仍必須由模型產生。
+這個 middleware 只用保守的 literal parser（見 literal_facts.py）保存計算必要
+欄位，不推論資格、CMS 或金額；看不懂的說法一律交給模型。模型填的值要在使用者的話裡
+找得到根據才採用，資格、試算、建稿、發布也只會依目前已知的資料依序執行。
+模型若在已有多個明確欄位時仍漏掉第一個資格工具，最多只會被要求重試一次。
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field, replace
 from typing import Any, NotRequired
 from uuid import uuid4
 
@@ -18,6 +20,19 @@ from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResp
 from langchain.tools.tool_node import ToolCallRequest
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.types import Command
+
+from .literal_facts import (
+    CAREGIVER_FIELD,
+    CMS_FIELD,
+    COPAY_FACT_FIELDS,
+    SPEND_FIELD,
+    WELFARE_FIELD,
+    CaseFacts,
+    asked_fields,
+    read_message,
+    read_messages,
+    read_reply,
+)
 
 
 _ELIGIBILITY_FIELDS = (
@@ -45,92 +60,71 @@ _FIELD_LABELS = {
     "official_cms_level": "是否已有照管中心正式核定的長照需要等級（CMS 第 2–8 級；不知道可直接回答不知道）",
 }
 
+_WORKFLOW_TOOLS = frozenset(
+    {"eligibility_check", "copay_estimate", "build_report_draft", "publish_report"}
+)
 _BLOCKED_STATUS = "BLOCKED_UNTIL_ELIGIBILITY_COMPLETE"
 _INITIAL_RETRY_MARKER = "INITIAL_ELIGIBILITY_TOOL_RETRY"
 _TOOL_CALL_CODE_FENCE = re.compile(
     r"^\s*```(?:tool_call|json)\s*(\{.*\})\s*```\s*$", re.DOTALL
 )
-_AGE_PATTERN = re.compile(r"(?<!\d)(\d{1,3})\s*歲")
-_CMS_LEVEL_PATTERN = re.compile(
-    r"(?<![A-Za-z])CMS\s*(?:等級)?\s*[:：]?\s*([2-8])(?!\d)", re.IGNORECASE
+# 規則版本只看明確的「舊制／現制」；單獨出現的「2022 年」多半是發病年份。
+_LEGACY_VERSION_PATTERN = re.compile(
+    r"LEGACY_2022"
+    r"|(?<!勞保)(?<!勞退)(?<!領)(?<!用過)舊制"
+    r"(?!的?(?:身障|身心|殘障|手冊|證明|勞保|勞退|退休|年金|居家|服務))"
+    r"|2022\s*年?\s*的?\s*(?:版|規則|規定|制度|標準|辦法|算法)"
 )
-_CMS_REFERENCE_RANGE_PATTERN = re.compile(
-    r"(?<![A-Za-z])CMS\s*(?:等級)?\s*[:：]?\s*[2-8]\s*"
-    r"(?:至|到|[-–—~～])\s*[2-8]\s*(?:級)?",
+_CURRENT_VERSION_PATTERN = re.compile(
+    r"CURRENT_2026_07|現制|現行(?:規|制|標|辦)"
+    r"|新制(?!的?(?:身障|身心|殘障|手冊|證明|勞保|勞退|退休))"
+    r"|新的?(?:規定|規則|標準|辦法)"
+    r"|2026\s*年?\s*(?:7\s*月)?\s*的?\s*(?:版|規則|規定|制度|標準|辦法|算法)"
+)
+_DECLINED_VERSION_PATTERN = re.compile(
+    r"(?:不要|不用|不看|不必|別用|別管|不想|不需要|不是要|沒有要|取消)[^，,。；;\n]{0,4}(舊制|現制|2022|2026)"
+    r"|(舊制|現制|2022|2026)[^，,。；;\n]{0,4}(?:不用|不要|不看|不必|不需要|取消|算了)"
+)
+_NO_COMPARISON_PATTERN = re.compile(
+    r"(?:不要|不用|不必|不需要|別|不想|取消)[^，,。；;\n]{0,4}(?:比較|並列|對照|舊制|2022)"
+    r"|(?:舊制|2022)[^，,。；;\n]{0,4}(?:不用|不要|不看|不必|不需要|取消|算了)"
+    r"|(?:只(?:要|看|用)|就用)[^，,。；;\n]{0,3}(?:現制|新制)|(?:現制|新制)就(?:好|可以)"
+)
+# UI 只用此指令表示「現制主報告另附歷史快照比較」。字串刻意不含
+# LEGACY_2022／2022／舊制，避免將比較意圖誤判為切換主規則版本。
+CURRENT_WITH_HISTORICAL_COMPARISON_DIRECTIVE = (
+    "[INTERFACE_COMPARE_HISTORICAL_SNAPSHOT=true; "
+    "PRIMARY_RULE=CURRENT_2026_07]"
+)
+_COMPARE_PATTERN = re.compile(r"比較|並列|對照|差異|差別|差多少|不同")
+
+# 模型自己寫的金額或比例，沒有經過工具驗證，不能給使用者看。
+UNVERIFIED_AMOUNT_PATTERN = re.compile(
+    r"(?:NT\s*\$|新臺幣|\d[\d,]*(?:\.\d+)?\s*元|\d+(?:\.\d+)?\s*%)",
     re.IGNORECASE,
 )
-_CMS_UNKNOWN_PATTERNS = (
-    re.compile(
-        r"(?:尚未|還沒|未曾|沒有)\s*(?:接受|進行|做|取得|獲得)?\s*"
-        r"(?:正式)?\s*CMS(?:\s*(?:評估|等級|結果))?",
-        re.IGNORECASE,
-    ),
-    re.compile(
-        r"(?:不知道|不清楚|未知|尚不確定|無法確認)\s*(?:正式)?\s*"
-        r"CMS(?:\s*等級)?",
-        re.IGNORECASE,
-    ),
-    re.compile(
-        r"(?:不知道|不清楚|未知|尚不確定|無法確認)\s*(?:自己)?\s*"
-        r"(?:有沒有|是否有)?\s*(?:正式)?\s*CMS(?:\s*等級)?",
-        re.IGNORECASE,
-    ),
-    re.compile(
-        r"(?<![A-Za-z])CMS(?:\s*等級)?\s*"
-        r"(?:我|本人)?\s*(?:未知|不知道|不清楚|尚未評估|未評估|不確定)",
-        re.IGNORECASE,
-    ),
-    re.compile(
-        r"(?:不要|不得|請勿)\s*(?:推估|猜測|臆測)\s*(?:正式)?\s*CMS",
-        re.IGNORECASE,
-    ),
-)
-_DURATION_PATTERNS = (
-    re.compile(
-        r"(?:失能|生活需要協助|需要生活協助|需要(?:他人)?協助|"
-        r"生活協助需求|協助需求|需求)"
-        r"\s*(?:已|持續|只有)?\s*(\d+)\s*(天|日|週|周|星期|個?月|年)"
-    ),
-    re.compile(r"(?:已|持續|大約|約|只有)\s*(\d+)\s*(天|日|週|周|星期|個?月|年)"),
-)
-_PLANNED_SPEND_PATTERN = re.compile(
-    r"(?:預計(?:每月)?服務費|這個月預計服務費|服務費|預計服務)"
-    r"\s*([\d,]+)\s*元?"
-)
-_WELFARE_CATEGORY_PATTERN = re.compile(
-    r"(?P<second>第二類|(?:長照)?中低收入戶)"
-    r"|(?P<first>第一類|(?:長照)?低收入戶)"
-    r"|(?P<third>第三類|(?:長照)?一般戶)"
-)
 
-_COMMUNITY_RESIDENCE_PATTERN = re.compile(
-    r"住家裡|住在家(?:裡|中)?|居家|獨居|"
-    r"住(?:在)?(?:自己(?:的)?家|自家)(?:裡|中)?|"
-    r"(?:自己|獨自)住|(?:1|一)個人住|"
-    r"住(?:在)?[^，。；\n]{0,12}(?:套房|公寓|住宅|透天|自宅|家中|家裡)"
+_FOLLOWUP_PREFIX = "請先補充："
+# 使用者在反問，不是在回答。
+_ASKS_BACK_PATTERN = re.compile(
+    r"[?？嗎]|什麼|甚麼|怎麼|如何|為何|多少|哪|意思|解釋|說明"
 )
-_RESIDENCE_EVIDENCE_PATTERN = re.compile(
-    rf"住宿式機構|團體家屋|{_COMMUNITY_RESIDENCE_PATTERN.pattern}"
-)
-
-
-_FIELD_EVIDENCE_PATTERNS: dict[str, re.Pattern[str]] = {
-    "age": re.compile(r"年齡|\d{1,3}\s*歲"),
-    "indigenous": re.compile(r"原住民"),
-    "has_disability_certificate": re.compile(r"身障|身心障礙"),
-    "has_dementia_diagnosis": re.compile(r"失智"),
-    "is_pac_case": re.compile(r"PAC|急性後期照護|出院準備", re.IGNORECASE),
-    "has_functional_impairment": re.compile(
-        r"失能|生活協助|需要(?:他人)?協助|不需要(?:他人)?協助|"
-        r"洗澡|穿衣|吃飯|走動|如廁|"
-        r"(?:自己|自行|獨立).{0,8}(?:進行|完成|處理|做)|"
-        r"(?:希望|想要|需要).{0,6}(?:有人|他人)?(?:幫助|幫忙)"
+# 資料還不齊時，模型的說明不能帶著金額、另一組問題，或這個人符不符合的結論。
+_QUESTION_SENTENCE = re.compile(r"[?？]|請(?:先|再)?(?:問|提供|補充|告訴|回答)")
+_CONCLUSION_SENTENCE = re.compile(r"符合|資格|條件|(?:可以?|能|無法)申請")
+_CONDITIONAL_SENTENCE = re.compile(r"是否|影響|會不會|能不能")
+_COPAY_UNSURE_HELP = {
+    WELFARE_FIELD: (
+        "不確定福利身分的話：領有低收入戶證明是第一類，中低收入戶證明是第二類，都沒有就是"
+        "第三類（一般戶）。可以向戶籍地公所或 1966 長照專線確認；想先看一般戶的結果，"
+        "請回答「先用一般戶算」。"
     ),
-    "impairment_duration_months": re.compile(
-        r"\d+\s*(?:天|日|週|周|星期|個?月|年)|半年|一年"
-    ),
-    "residence_status": _RESIDENCE_EVIDENCE_PATTERN,
-    "official_cms_level": re.compile(r"CMS", re.IGNORECASE),
+    CAREGIVER_FIELD: "有沒有聘請外籍看護會影響可用額度，確認後請回答「有」或「沒有」。",
+}
+_COPAY_FOLLOWUP_LABELS = {
+    WELFARE_FIELD: "福利身分是第一類（低收入戶）、第二類（中低收入戶）還是第三類（一般戶）？",
+    CAREGIVER_FIELD: "家裡有沒有聘請外籍看護？",
+    SPEND_FIELD: "每月預計的服務費總共是多少元？",
 }
 
 
@@ -167,56 +161,183 @@ def _current_turn(messages: list[BaseMessage]) -> list[BaseMessage]:
     return messages
 
 
-def _is_missing(field: str, value: Any) -> bool:
-    if value is None:
-        return True
-    if field == "residence_status" and value == "UNKNOWN":
-        return True
-    return False
+def _is_missing(name: str, value: Any) -> bool:
+    return value is None or (name == "residence_status" and value == "UNKNOWN")
 
 
-def _has_user_evidence(messages: list[BaseMessage], field: str) -> bool:
-    """確認使用者至少談過該欄位，避免模型把未提及的值當成已知。"""
+@dataclass(slots=True)
+class _CaseView:
+    """依序讀完整段對話後，目前對這位家人知道什麼。"""
 
-    pattern = _FIELD_EVIDENCE_PATTERNS.get(field)
-    if pattern is None:
-        return field == "rule_version"
-    return any(
-        isinstance(message, HumanMessage) and pattern.search(_message_text(message))
-        for message in messages
-    )
+    facts: CaseFacts = field(default_factory=CaseFacts)
+    # 使用者說過的值，加上模型填寫且有根據的值；使用者更正後即移除。
+    known: dict[str, Any] = field(default_factory=dict)
+    # 使用者談過內容的欄位；不在這裡的欄位，模型填什麼都不採用。
+    evidence: set[str] = field(default_factory=set)
+    unsure: set[str] = field(default_factory=set)
+    # 使用者說過不對的值；模型再填同一個值也不採用。
+    rejected: dict[str, Any] = field(default_factory=dict)
+    rule_version: str = "CURRENT_2026_07"
+
+    @property
+    def values(self) -> dict[str, Any]:
+        return {**self.known, **self.facts.certain}
+
+    @property
+    def cms_is_unknown(self) -> bool:
+        return self.values.get(CMS_FIELD, 0) is None
+
+    def accept(self, incoming: dict[str, Any]) -> None:
+        """採用模型填的值；沒有根據的不收，使用者明確說過的不改。"""
+
+        for name in (*_ELIGIBILITY_FIELDS, *COPAY_FACT_FIELDS):
+            value = incoming.get(name)
+            if (
+                name in self.evidence
+                and name not in self.facts.certain
+                and not _is_missing(name, value)
+                and (name not in self.rejected or self.rejected[name] != value)
+            ):
+                self.known[name] = value
+
+    def eligibility_args(self) -> dict[str, Any]:
+        values = self.values
+        args = {name: values[name] for name in _ELIGIBILITY_FIELDS if name in values}
+        return {**args, "rule_version": self.rule_version}
+
+    def missing_for_copay(self) -> list[str]:
+        """試算前還要問的欄位；服務費可以不給，但提過金額就要弄清楚是多少。"""
+
+        values = self.values
+        return [
+            name
+            for name in COPAY_FACT_FIELDS
+            if values.get(name) is None
+            and (name != SPEND_FIELD or name in self.evidence)
+        ]
+
+    def copay_args(self, cms_level: Any) -> dict[str, Any]:
+        values = self.values
+        args = {name: values[name] for name in COPAY_FACT_FIELDS if name in values}
+        args.setdefault(SPEND_FIELD, None)
+        return {**args, "cms_level": cms_level, "rule_version": self.rule_version}
+
+
+def _review_case(messages: list[BaseMessage], state: Any = None) -> _CaseView:
+    """從頭讀一遍對話；換人、更正、不知道都依先後順序處理。"""
+
+    view = _CaseView()
+    question = ""
+    for message in messages:
+        text = _message_text(message)
+        if isinstance(message, HumanMessage):
+            asked = asked_fields(question, _FIELD_LABELS)
+            view.facts = read_message(view.facts, text, asked=asked)
+            if view.facts.switched_person:
+                view.known.clear()
+                view.evidence.clear()
+                view.unsure.clear()
+                view.rejected.clear()
+            if view.facts.pending is not None:
+                question = ""
+                continue  # 還不知道在說誰，先不採用這一則
+            # 只看在說這位家人的部分，不把照顧者或別人的資料當根據。
+            answered, unsure = read_reply(view.facts.heard, asked)
+            answered |= view.facts.stated.keys()
+            view.unsure = (view.unsure - answered) | unsure
+            view.evidence = (view.evidence | answered) - unsure
+            if SPEND_FIELD in asked - answered:
+                view.evidence.discard(SPEND_FIELD)  # 問過了沒答，就當作沒有金額
+            for name in answered - view.facts.withdrawn.keys():
+                view.rejected.pop(name, None)
+            for name, value in view.facts.withdrawn.items():
+                previous = view.known.pop(name, None)
+                if name in view.facts.retracted and (value, previous) != (None, None):
+                    view.rejected[name] = previous if value is None else value
+            view.known.update(view.facts.stated)
+            if CMS_FIELD not in view.facts.stated:
+                if CMS_FIELD in answered and view.cms_is_unknown:
+                    view.known.pop(CMS_FIELD)  # 先前說不知道，這次說了等級
+            elif view.facts.stated[CMS_FIELD] is None:
+                view.evidence.discard(CMS_FIELD)  # 說了不知道，就不收模型猜的
+            question = ""
+        elif isinstance(message, AIMessage):
+            for call in message.tool_calls:
+                args = call.get("args")
+                if call.get("name") in {"eligibility_check", "copay_estimate"} and (
+                    isinstance(args, dict)
+                ):
+                    view.accept(args)
+            question = text or question
+    view.rule_version = _desired_rule_version(messages)
+
+    # before_model 已看過該輪最新 HumanMessage；節點看到的訊息較少時以它為準。
+    state = state if isinstance(state, dict) else {}
+    remembered: dict[str, Any] = {}
+    for key in ("case_explicit_copay_facts", "case_explicit_eligibility_facts"):
+        facts = state.get(key)
+        remembered.update(facts if isinstance(facts, dict) else {})
+    view.rule_version = remembered.pop("rule_version", view.rule_version)
+    remembered.pop("cms_level", None)
+    if remembered:
+        view.facts = replace(
+            view.facts, certain={**view.facts.certain, **remembered}
+        )
+    return view
 
 
 def _desired_rule_version(messages: list[BaseMessage]) -> str:
     """只有使用者明確提到舊制時才離開現制預設。"""
 
     for message in reversed(messages):
-        if not isinstance(message, HumanMessage):
-            continue
-        text = _message_text(message)
-        if "LEGACY_2022" in text or "舊制" in text or "2022" in text:
-            return "LEGACY_2022"
-        if "CURRENT_2026_07" in text or "現制" in text or "2026" in text:
-            return "CURRENT_2026_07"
+        if isinstance(message, HumanMessage):
+            version = _rule_version_intent(_message_text(message))
+            if version is not None:
+                return version
     return "CURRENT_2026_07"
 
 
 def _rule_version_intent(text: str) -> str | None:
-    if "LEGACY_2022" in text or "舊制" in text or "2022" in text:
-        return "LEGACY_2022"
-    if "CURRENT_2026_07" in text or "現制" in text or "2026" in text:
+    declined = _DECLINED_VERSION_PATTERN.search(text)
+    text = _DECLINED_VERSION_PATTERN.sub("", text)
+    legacy = bool(_LEGACY_VERSION_PATTERN.search(text))
+    if declined is not None and (declined[1] or declined[2]) in {
+        "舊制", "2022"
+    } and not legacy:
         return "CURRENT_2026_07"
-    return None
+    if _CURRENT_VERSION_PATTERN.search(text) or (
+        legacy
+        and _COMPARE_PATTERN.search(text)
+        and not _NO_COMPARISON_PATTERN.search(text)
+    ):
+        # 同時提到兩者，或說要比較時，主報告用現制，舊制另外並列。
+        return "CURRENT_2026_07"
+    return "LEGACY_2022" if legacy else None
 
 
-def _explicit_bool(
-    text: str, *, false_patterns: tuple[str, ...], true_patterns: tuple[str, ...]
-) -> bool | None:
-    if any(re.search(pattern, text, re.IGNORECASE) for pattern in false_patterns):
+def asks_legacy_comparison(text: str) -> bool | None:
+    """使用者要不要把舊制和現制放在一起看；沒有提到時回傳 None。"""
+
+    if _NO_COMPARISON_PATTERN.search(text):
         return False
-    if any(re.search(pattern, text, re.IGNORECASE) for pattern in true_patterns):
+    asks = _LEGACY_VERSION_PATTERN.search(text) and (
+        _COMPARE_PATTERN.search(text) or _CURRENT_VERSION_PATTERN.search(text)
+    )
+    return True if asks else None
+
+
+def legacy_comparison_intent(messages: list[BaseMessage]) -> bool | None:
+    """介面的勾選只看最新一則；打字要求的，到使用者說不用為止都有效。"""
+
+    texts = [
+        _message_text(message)
+        for message in messages
+        if isinstance(message, HumanMessage)
+    ]
+    if texts and CURRENT_WITH_HISTORICAL_COMPARISON_DIRECTIVE in texts[-1]:
         return True
-    return None
+    intents = [asks_legacy_comparison(text) for text in texts]
+    return next((intent for intent in reversed(intents) if intent is not None), None)
 
 
 def explicit_cms_intent(messages: list[BaseMessage]) -> tuple[bool, int | None]:
@@ -227,179 +348,19 @@ def explicit_cms_intent(messages: list[BaseMessage]) -> tuple[bool, int | None]:
     「CMS 2 至 8 級參考表」會回傳 ``(False, None)``。
     """
 
-    latest: tuple[int, int | None] | None = None
-    offset = 0
-    for message in messages:
-        if not isinstance(message, HumanMessage):
-            continue
-        text = _message_text(message)
-        range_spans = [match.span() for match in _CMS_REFERENCE_RANGE_PATTERN.finditer(text)]
-        for match in _CMS_LEVEL_PATTERN.finditer(text):
-            if any(start <= match.start() < end for start, end in range_spans):
-                continue
-            candidate = (offset + match.start(), int(match.group(1)))
-            if latest is None or candidate[0] >= latest[0]:
-                latest = candidate
-        for pattern in _CMS_UNKNOWN_PATTERNS:
-            for match in pattern.finditer(text):
-                candidate = (offset + match.start(), None)
-                if latest is None or candidate[0] >= latest[0]:
-                    latest = candidate
-        offset += len(text) + 1
-    if latest is None:
-        return False, None
-    return True, latest[1]
+    facts = _review_case(messages).facts.certain
+    return CMS_FIELD in facts, facts.get(CMS_FIELD)
 
 
-def _explicit_eligibility_facts(messages: list[BaseMessage]) -> dict[str, Any]:
-    """只擷取格式明確、可逐字核對的欄位，不從疾病或年齡推定失能。"""
-
-    facts: dict[str, Any] = {}
-    for message in messages:
-        if not isinstance(message, HumanMessage):
-            continue
-        text = _message_text(message)
-        if match := _AGE_PATTERN.search(text):
-            facts["age"] = int(match.group(1))
-        boolean_specs = {
-            "indigenous": (
-                (r"不是原住民", r"非原住民"),
-                (r"是原住民", r"(?<!不)(?<!非)原住民"),
-            ),
-            "has_disability_certificate": (
-                (
-                    r"沒有身(?:心)?障",
-                    r"無身(?:心)?障",
-                    r"(?:身心障礙證明|身障證明|身心障礙)[^。；\n]{0,20}(?:都)?沒有",
-                ),
-                (r"有身心障礙證明", r"領有身心障礙證明", r"有身障證明"),
-            ),
-            "has_dementia_diagnosis": (
-                (
-                    r"沒有失智",
-                    r"沒有[^，。；]{0,8}失智",
-                    r"無失智",
-                    r"(?:醫師)?(?:確診|診斷)?失智[^。；\n]{0,12}(?:都)?沒有",
-                ),
-                (r"確診失智", r"有失智診斷", r"醫師.*失智"),
-            ),
-            "is_pac_case": (
-                (
-                    r"不是\s*PAC",
-                    r"非\s*PAC",
-                    r"沒有\s*PAC",
-                    r"沒有[^，。；]{0,20}(?:或)?\s*PAC",
-                    r"無(?:身障)?(?:失智)?\s*PAC",
-                ),
-                (r"是.*PAC.*個案", r"PAC\s*個案", r"出院準備\s*PAC"),
-            ),
-            "has_functional_impairment": (
-                (
-                    r"不需要(?:他人)?協助",
-                    r"無需(?:他人)?協助",
-                    r"沒有失能",
-                    r"(?:自己|自行|獨立)(?:都)?可以(?:完成|處理|做|進行)",
-                    r"可以(?:自己|自行|獨立)(?:完成|處理|做|進行)",
-                ),
-                (
-                    r"生活(?<!不)需要協助",
-                    r"(?<!不)需要生活協助",
-                    r"(?<!不)需要(?:他人)?協助",
-                    r"(?:希望|想要|需要).{0,6}(?:有人|他人)?(?:幫助|幫忙)",
-                    r"生活協助需求",
-                    r"目前需要協助",
-                    r"失能\s*\d+\s*(?:個)?月",
-                    r"(?:洗澡|穿衣|吃飯|起身走動|走動|如廁)"
-                    r".{0,20}(?<!不)需要.*協助",
-                ),
-            ),
-        }
-        for field, (false_patterns, true_patterns) in boolean_specs.items():
-            if field == "has_functional_impairment":
-                # 同一句可能同時列出「洗澡需協助、吃飯不需協助」。只要有
-                # 一項明確需要協助即為 True；只有負向敘述時才是 False。
-                value = _explicit_bool(
-                    text,
-                    false_patterns=(),
-                    true_patterns=tuple(true_patterns),
-                )
-                if value is None:
-                    value = _explicit_bool(
-                        text,
-                        false_patterns=tuple(false_patterns),
-                        true_patterns=(),
-                    )
-            else:
-                value = _explicit_bool(
-                    text,
-                    false_patterns=tuple(false_patterns),
-                    true_patterns=tuple(true_patterns),
-                )
-            if value is not None:
-                facts[field] = value
-
-        for pattern in _DURATION_PATTERNS:
-            if match := pattern.search(text):
-                value = int(match.group(1))
-                unit = match.group(2)
-                if unit in {"天", "日"}:
-                    months = value // 30
-                elif unit in {"週", "周", "星期"}:
-                    months = (value * 7) // 30
-                elif unit == "年":
-                    months = value * 12
-                else:
-                    months = value
-                facts["impairment_duration_months"] = months
-                break
-
-        if "住宿式機構" in text:
-            facts["residence_status"] = "RESIDENTIAL_INSTITUTION"
-        elif "團體家屋" in text:
-            facts["residence_status"] = "GROUP_HOME"
-        elif _COMMUNITY_RESIDENCE_PATTERN.search(text):
-            facts["residence_status"] = "COMMUNITY"
-
-    cms_was_stated, cms_level = explicit_cms_intent(messages)
-    if cms_was_stated:
-        facts["official_cms_level"] = cms_level
-    facts["rule_version"] = _desired_rule_version(messages)
-    return facts
+def _eligibility_view(facts: dict[str, Any]) -> dict[str, Any]:
+    return {name: facts[name] for name in _ELIGIBILITY_FIELDS if name in facts}
 
 
-def _explicit_copay_facts(messages: list[BaseMessage]) -> dict[str, Any]:
-    facts: dict[str, Any] = {}
-    for message in messages:
-        if not isinstance(message, HumanMessage):
-            continue
-        text = _message_text(message)
-        category_matches = list(_WELFARE_CATEGORY_PATTERN.finditer(text))
-        if category_matches:
-            latest = category_matches[-1]
-            facts["welfare_category"] = {
-                "first": "FIRST",
-                "second": "SECOND",
-                "third": "THIRD",
-            }[latest.lastgroup or "third"]
-        caregiver = _explicit_bool(
-            text,
-            false_patterns=(
-                r"沒有外籍(?:家庭)?看護",
-                r"無外籍(?:家庭)?看護",
-                r"沒有外看",
-                r"無外看",
-            ),
-            true_patterns=(r"有外籍(?:家庭)?看護", r"有外看"),
-        )
-        if caregiver is not None:
-            facts["has_foreign_caregiver"] = caregiver
-        if match := _PLANNED_SPEND_PATTERN.search(text):
-            facts["planned_spend"] = int(match.group(1).replace(",", ""))
-    cms_was_stated, cms_level = explicit_cms_intent(messages)
-    if cms_was_stated:
-        facts["cms_level"] = cms_level
-    facts["rule_version"] = _desired_rule_version(messages)
-    return facts
+def _copay_view(facts: dict[str, Any]) -> dict[str, Any]:
+    view = {name: facts[name] for name in COPAY_FACT_FIELDS if name in facts}
+    if CMS_FIELD in facts:
+        view["cms_level"] = facts[CMS_FIELD]
+    return view
 
 
 def merge_explicit_case_facts(
@@ -410,54 +371,14 @@ def merge_explicit_case_facts(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """把單一已遮蔽 user turn 合併成不含原文的跨輪必要欄位。"""
 
-    message = HumanMessage(content=text)
-    eligibility = dict(previous_eligibility or {})
-    copay = dict(previous_copay or {})
-    current_eligibility = _explicit_eligibility_facts([message])
-    current_copay = _explicit_copay_facts([message])
-    current_eligibility.pop("rule_version", None)
-    current_copay.pop("rule_version", None)
-    eligibility.update(current_eligibility)
-    copay.update(current_copay)
-    version = _rule_version_intent(text) or eligibility.get(
-        "rule_version", "CURRENT_2026_07"
-    )
-    eligibility["rule_version"] = version
-    copay["rule_version"] = version
+    previous = {**(previous_copay or {}), **(previous_eligibility or {})}
+    previous.pop("cms_level", None)
+    known_version = previous.pop("rule_version", "CURRENT_2026_07")
+    facts = read_messages([text], start=previous).certain
+    version = _rule_version_intent(text) or known_version
+    eligibility = {**_eligibility_view(facts), "rule_version": version}
+    copay = {**_copay_view(facts), "rule_version": version}
     return eligibility, copay
-
-
-def _accumulated_eligibility_args(messages: list[BaseMessage]) -> dict[str, Any]:
-    accumulated: dict[str, Any] = {}
-    for message in messages:
-        if not isinstance(message, AIMessage):
-            continue
-        for call in message.tool_calls:
-            if call.get("name") != "eligibility_check":
-                continue
-            args = call.get("args")
-            if not isinstance(args, dict):
-                continue
-            for field in _ELIGIBILITY_FIELDS:
-                value = args.get(field)
-                if _has_user_evidence(messages, field) and not _is_missing(
-                    field, value
-                ):
-                    accumulated[field] = value
-    accumulated.update(_explicit_eligibility_facts(messages))
-    return accumulated
-
-
-def _merge_eligibility_args(
-    messages: list[BaseMessage], incoming: dict[str, Any]
-) -> dict[str, Any]:
-    merged = _accumulated_eligibility_args(messages)
-    for field in _ELIGIBILITY_FIELDS:
-        value = incoming.get(field)
-        if _has_user_evidence(messages, field) and not _is_missing(field, value):
-            merged[field] = value
-    merged.update(_explicit_eligibility_facts(messages))
-    return merged
 
 
 def _tool_payload(message: ToolMessage | None) -> dict[str, Any] | None:
@@ -484,24 +405,131 @@ def _latest_tool_message(
     return None
 
 
-def _eligibility_ready(messages: list[BaseMessage]) -> tuple[bool, dict[str, Any] | None]:
+def _checked_args(message: ToolMessage) -> dict[str, Any] | None:
+    """工具實際執行時用的參數（由 _attach_validated_arguments 留下）。"""
+
+    artifact = message.artifact
+    args = artifact.get("validated_arguments") if isinstance(artifact, dict) else None
+    return args if isinstance(args, dict) else None
+
+
+def _same_case(checked: dict[str, Any] | None, current: dict[str, Any]) -> bool:
+    """先前工具用的資料，和目前已知的是否相同。"""
+
+    def comparable(args: dict[str, Any]) -> dict[str, Any]:
+        return {name: value for name, value in args.items() if not _is_missing(name, value)}
+
+    return checked is None or comparable(checked) == comparable(current)
+
+
+def _eligibility_ready(
+    messages: list[BaseMessage], view: _CaseView
+) -> tuple[bool, dict[str, Any] | None]:
+    """資格資料已齊全，而且檢查之後使用者沒有再更正。"""
+
     latest = _latest_tool_message(messages, "eligibility_check")
     payload = _tool_payload(latest[1]) if latest is not None else None
-    return bool(payload and payload.get("status") != "INSUFFICIENT_INFORMATION"), payload
+    ready = (
+        latest is not None
+        and payload is not None
+        and payload.get("status") != "INSUFFICIENT_INFORMATION"
+        and _same_case(_checked_args(latest[1]), view.eligibility_args())
+    )
+    return ready, payload
+
+
+def _copay_ready(messages: list[BaseMessage], view: _CaseView, cms_level: Any) -> bool:
+    eligibility = _latest_tool_message(messages, "eligibility_check")
+    copay = _latest_tool_message(messages, "copay_estimate")
+    return (
+        eligibility is not None
+        and copay is not None
+        and copay[0] > eligibility[0]
+        and _same_case(_checked_args(copay[1]), view.copay_args(cms_level))
+    )
 
 
 def _exact_publication_args(messages: list[BaseMessage]) -> dict[str, str] | None:
-    """從確定性 draft tool result 取回 HITL 必須展示的原文。"""
+    """從這一輪的確定性 draft tool result 取回 HITL 必須展示的原文。"""
 
-    latest = _latest_tool_message(messages, "build_report_draft")
+    turn = _current_turn(messages)
+    latest = _latest_tool_message(turn, "build_report_draft")
     payload = _tool_payload(latest[1]) if latest is not None else None
-    if payload is None:
+    if latest is None or payload is None:
         return None
+    for name in ("eligibility_check", "copay_estimate"):
+        step = _latest_tool_message(turn, name)
+        if step is not None and step[0] > latest[0]:
+            return None  # 草稿之後又重查過，內容可能已經不同
     report_id = payload.get("report_id")
     markdown = payload.get("markdown")
     if not isinstance(report_id, str) or not isinstance(markdown, str):
         return None
     return {"report_id": report_id, "report_markdown": markdown}
+
+
+def _draft_was_declined(messages: list[BaseMessage]) -> bool:
+    """草稿已被退回；使用者說明要改什麼之前，不再產生同一份。"""
+
+    for message in reversed(messages):
+        if isinstance(message, ToolMessage) and message.name == "publish_report":
+            return message.status == "error"
+        if isinstance(message, HumanMessage) and not _is_only_thanks(
+            _message_text(message)
+        ):
+            return False
+    return False
+
+
+def _is_only_thanks(text: str) -> bool:
+    """「謝謝」「好的」沒有要更正，也沒有要再產生一次。"""
+
+    return bool(re.fullmatch(r"(?:好|好的|謝謝你?|感謝|了解|知道了|不用了?|[，,。!！~\s])+", text))
+
+
+def _plan_tool_call(
+    name: str, args: dict[str, Any], messages: list[BaseMessage], view: _CaseView
+) -> tuple[str, dict[str, Any]] | None:
+    """把模型要求的工具換成目前真正輪到的那一步；要先問使用者時回傳 None。
+
+    順序固定是資格檢查、試算（有正式 CMS 才做）、建稿、發布。同一輪已用相同資料
+    做完的步驟不重做，避免模型反覆呼叫同一個工具直到碰上限。
+    """
+
+    if name not in _WORKFLOW_TOOLS:
+        return name, args
+    if view.facts.question:
+        return None  # 先問清楚在說哪一位家人
+    if _draft_was_declined(messages):
+        return None
+    if name == "eligibility_check":
+        view.accept(args)
+    elif name == "copay_estimate":
+        view.accept({key: args.get(key) for key in COPAY_FACT_FIELDS})
+
+    turn = _current_turn(messages)
+    ready, payload = _eligibility_ready(messages, view)
+    checked_now = _latest_tool_message(turn, "eligibility_check") is not None
+    if not ready or payload is None or (name == "eligibility_check" and not checked_now):
+        eligibility_args = view.eligibility_args()
+        if _repeats_incomplete_check(messages, eligibility_args):
+            # 模型填的值若沒有根據，它會一直重查；直接問使用者缺的那一項。
+            return None
+        return "eligibility_check", eligibility_args
+
+    cms_level = payload.get(CMS_FIELD)
+    if cms_level is not None and not _copay_ready(messages, view, cms_level):
+        if view.missing_for_copay():
+            return None
+        return "copay_estimate", view.copay_args(cms_level)
+
+    publication = _exact_publication_args(messages)
+    if publication is not None and _latest_tool_message(turn, "publish_report") is None:
+        # HITL 必須展示確定性草稿的原始 ID 與 Markdown，不用模型重寫的版本。
+        return "publish_report", publication
+    # 沒有正式 CMS 時不試算，改做參考報告；內容由 tool guard 從工具結果填入。
+    keep = {"compare_legacy": args["compare_legacy"]} if "compare_legacy" in args else {}
+    return "build_report_draft", keep
 
 
 def _blocked_message(request: ToolCallRequest, reason: str) -> ToolMessage:
@@ -518,116 +546,81 @@ def _blocked_message(request: ToolCallRequest, reason: str) -> ToolMessage:
 
 
 def _guard_tool_call(request: ToolCallRequest) -> ToolCallRequest | ToolMessage:
+    """執行前的最後一道檢查：參數只取使用者說過或工具驗證過的值。"""
+
     messages = _messages_from_state(request.state)
-    state = request.state if isinstance(request.state, dict) else {}
-    explicit_eligibility = state.get("case_explicit_eligibility_facts", {})
-    explicit_eligibility = (
-        dict(explicit_eligibility) if isinstance(explicit_eligibility, dict) else {}
-    )
-    explicit_copay = state.get("case_explicit_copay_facts", {})
-    explicit_copay = dict(explicit_copay) if isinstance(explicit_copay, dict) else {}
+    view = _review_case(messages, request.state)
     name = request.tool_call["name"]
     args = request.tool_call.get("args", {})
     args = dict(args) if isinstance(args, dict) else {}
-    cms_was_stated, explicit_cms_level = explicit_cms_intent(messages)
-    cms_is_explicitly_unknown = (
-        cms_was_stated and explicit_cms_level is None
-    ) or (
-        "official_cms_level" in explicit_eligibility
-        and explicit_eligibility["official_cms_level"] is None
-    )
+    if view.facts.question and name in _WORKFLOW_TOOLS:
+        return _blocked_message(request, view.facts.question)
 
     if name == "eligibility_check":
-        validated_args = _merge_eligibility_args(messages, args)
-        # before_model 已看過該輪最新 HumanMessage；它的明確值優先於模型誤讀。
-        validated_args.update(explicit_eligibility)
-        modified = {
-            **request.tool_call,
-            "args": validated_args,
-        }
-        return request.override(tool_call=modified)
+        view.accept(args)
+        return request.override(
+            tool_call={**request.tool_call, "args": view.eligibility_args()}
+        )
 
     if name == "copay_estimate":
-        if cms_is_explicitly_unknown:
+        ready, payload = _eligibility_ready(messages, view)
+        if view.cms_is_unknown or (
+            ready and payload is not None and payload.get(CMS_FIELD) is None
+        ):
             return _blocked_message(
                 request,
-                "使用者已明確表示尚未取得正式 CMS；不得猜測個人等級或呼叫"
-                " copay_estimate。請改建立 CMS 未知參考報告。",
+                "使用者沒有提供正式 CMS；不得猜測個人等級或呼叫 copay_estimate。"
+                "請改建立 CMS 未知參考報告。",
             )
-        ready, _ = _eligibility_ready(messages)
-        if not ready:
+        if not ready or payload is None:
             return _blocked_message(
                 request,
                 "資格資料尚未完整。請先依所有使用者訊息重新呼叫 eligibility_check；"
                 "不得直接試算金額。",
             )
-        args.update(_explicit_copay_facts(messages))
-        args.update(explicit_copay)
-        if payload := _eligibility_ready(messages)[1]:
-            if payload.get("official_cms_level") is not None:
-                args["cms_level"] = payload["official_cms_level"]
-        return request.override(tool_call={**request.tool_call, "args": args})
+        view.accept({key: args.get(key) for key in COPAY_FACT_FIELDS})
+        return request.override(
+            tool_call={
+                **request.tool_call,
+                "args": view.copay_args(payload[CMS_FIELD]),
+            }
+        )
 
     if name == "build_report_draft":
-        ready, payload = _eligibility_ready(messages)
+        ready, payload = _eligibility_ready(messages, view)
         if not ready or payload is None:
             return _blocked_message(
                 request,
                 "資格資料尚未完整。請先完成 eligibility_check，再建立報告草稿。",
             )
-        if payload.get("official_cms_level") is None and (
-            _has_explicit_cms(messages)
-            or explicit_eligibility.get("official_cms_level") is not None
-        ):
-            return _blocked_message(
-                request,
-                "使用者已明確提供正式 CMS 2–8，但 eligibility_check 漏傳該值。"
-                "請先依原文重新呼叫 eligibility_check；不得降級成 CMS 未知參考報告。",
-            )
-        eligibility = _latest_tool_message(messages, "eligibility_check")
-        copay = _latest_tool_message(messages, "copay_estimate")
-        if payload.get("official_cms_level") is not None and not cms_is_explicitly_unknown and (
-            eligibility is None or copay is None or copay[0] < eligibility[0]
-        ):
+        cms_level = payload.get(CMS_FIELD)
+        if cms_level is not None and not _copay_ready(messages, view, cms_level):
             return _blocked_message(
                 request,
                 "已有正式 CMS，但尚未完成對應的 copay_estimate；不得跳過金額工具建稿。",
             )
-        args["rule_version"] = explicit_eligibility.get(
-            "rule_version", _desired_rule_version(messages)
+        eligibility = _latest_tool_message(messages, "eligibility_check")
+        checked = (_checked_args(eligibility[1]) if eligibility else None) or (
+            view.eligibility_args()
         )
-        eligibility_message = _latest_tool_message(messages, "eligibility_check")
-        if eligibility_message is not None:
-            artifact = eligibility_message[1].artifact
-            if isinstance(artifact, dict) and isinstance(
-                artifact.get("validated_arguments"), dict
-            ):
-                args.update(artifact["validated_arguments"])
-        if copay is not None and not cms_is_explicitly_unknown:
-            artifact = copay[1].artifact
-            if isinstance(artifact, dict) and isinstance(
-                artifact.get("validated_arguments"), dict
-            ):
-                copay_args = artifact["validated_arguments"]
-                for source, target in (
-                    ("welfare_category", "welfare_category"),
-                    ("has_foreign_caregiver", "has_foreign_caregiver"),
-                    ("planned_spend", "planned_spend"),
-                ):
-                    if source in copay_args:
-                        args[target] = copay_args[source]
-        args["rule_version"] = explicit_eligibility.get(
-            "rule_version", _desired_rule_version(messages)
+        # 模型自己填進建稿參數的值一律不用。
+        report_args = {key: checked.get(key) for key in _ELIGIBILITY_FIELDS}
+        report_args["residence_status"] = checked.get("residence_status") or "UNKNOWN"
+        report_args[CMS_FIELD] = cms_level
+        report_args["rule_version"] = view.rule_version
+        if cms_level is not None:
+            copay = _latest_tool_message(messages, "copay_estimate")
+            estimated = (_checked_args(copay[1]) if copay else None) or (
+                view.copay_args(cms_level)
+            )
+            report_args.update(
+                {key: estimated[key] for key in COPAY_FACT_FIELDS if key in estimated}
+            )
+        wanted = legacy_comparison_intent(messages)
+        report_args["compare_legacy"] = (
+            args.get("compare_legacy") is True if wanted is None else wanted
         )
-        if cms_is_explicitly_unknown:
-            args["official_cms_level"] = None
-            for field in (
-                "welfare_category",
-                "has_foreign_caregiver",
-                "planned_spend",
-            ):
-                args.pop(field, None)
-        return request.override(tool_call={**request.tool_call, "args": args})
+        return request.override(tool_call={**request.tool_call, "args": report_args})
 
     return request
 
@@ -635,122 +628,206 @@ def _guard_tool_call(request: ToolCallRequest) -> ToolCallRequest | ToolMessage:
 def _guard_model_response(
     request: ModelRequest, response: ModelResponse[Any]
 ) -> ModelResponse[Any]:
-    """在 tool node 建立前校正模型工具參數，使用此輪最新的 state facts。"""
+    """在 tool node 建立前，把模型的工具呼叫換成目前真正輪到的那一步。"""
 
-    state = request.state if isinstance(request.state, dict) else {}
-    explicit_eligibility = state.get("case_explicit_eligibility_facts", {})
-    explicit_eligibility = (
-        dict(explicit_eligibility) if isinstance(explicit_eligibility, dict) else {}
-    )
-    explicit_copay = state.get("case_explicit_copay_facts", {})
-    explicit_copay = dict(explicit_copay) if isinstance(explicit_copay, dict) else {}
-    latest_eligibility = _latest_tool_message(request.messages, "eligibility_check")
-    eligibility_payload = (
-        _tool_payload(latest_eligibility[1])
-        if latest_eligibility is not None
-        else None
-    )
-    cms_was_stated, explicit_cms_level = explicit_cms_intent(request.messages)
-    cms_is_explicitly_unknown = (
-        cms_was_stated and explicit_cms_level is None
-    ) or (
-        "official_cms_level" in explicit_eligibility
-        and explicit_eligibility["official_cms_level"] is None
-    )
+    messages = request.messages
     changed = False
     result: list[BaseMessage] = []
     for message in response.result:
         if not isinstance(message, AIMessage):
             result.append(message)
             continue
+        view = _review_case(messages, request.state)
         if not message.tool_calls:
-            if _should_recheck_eligibility(
-                explicit_eligibility, eligibility_payload
-            ):
-                result.append(
-                    message.model_copy(
-                        update={
-                            "content": "",
-                            "tool_calls": [
-                                {
-                                    "name": "eligibility_check",
-                                    "args": explicit_eligibility,
-                                    "id": f"intake-recheck-{uuid4().hex}",
-                                    "type": "tool_call",
-                                }
-                            ],
-                        }
-                    )
-                )
-                changed = True
-            elif (
-                eligibility_payload
-                and eligibility_payload.get("status") == "INSUFFICIENT_INFORMATION"
-            ):
-                result.append(
-                    message.model_copy(
-                        update={
-                            "content": _missing_followup(
-                                request.messages,
-                                eligibility_payload,
-                                explicit_eligibility=explicit_eligibility,
-                                explicit_copay=explicit_copay,
-                            )
-                        }
-                    )
-                )
-                changed = True
-            else:
-                result.append(message)
+            reminded = bool((request.state or {}).get("workflow_guard_last_stage"))
+            replacement = _guard_text_reply(messages, view, message, reminded)
+            changed = changed or replacement is not message
+            result.append(replacement)
             continue
         tool_calls: list[dict[str, Any]] = []
+        needs_answer = False
         for tool_call in message.tool_calls:
-            name = tool_call.get("name")
-            guarded_name = name
             raw_args = tool_call.get("args")
             args = dict(raw_args) if isinstance(raw_args, dict) else {}
-            if name == "eligibility_check":
-                args = _merge_eligibility_args(request.messages, args)
-                args.update(explicit_eligibility)
-                if cms_is_explicitly_unknown:
-                    args["official_cms_level"] = None
-            elif name == "copay_estimate":
-                ready, _ = _eligibility_ready(request.messages)
-                if cms_is_explicitly_unknown and ready:
-                    # 明確 unknown CMS 時，即使模型硬猜等級也直接改走參考報告；
-                    # build_report_draft 的 tool guard 會填入已驗證的資格 artifact。
-                    guarded_name = "build_report_draft"
-                    args = {}
-                elif not ready:
-                    # 模型若在新一輪補資料後直接跳到試算，先改成資格重檢；
-                    # 不使用或計算任何金額。
-                    guarded_name = "eligibility_check"
-                    args = _merge_eligibility_args(request.messages, {})
-                    args.update(explicit_eligibility)
-                    if cms_is_explicitly_unknown:
-                        args["official_cms_level"] = None
-                else:
-                    args.update(explicit_copay)
-                    if explicit_eligibility.get("official_cms_level") is not None:
-                        args["cms_level"] = explicit_eligibility[
-                            "official_cms_level"
-                        ]
-            elif name == "publish_report":
-                # 相容 adapter 偶爾把 Markdown 換行再次跳脫成字面 `\n`；HITL
-                # 必須改用剛才確定性 draft tool 的原始 ID 與 Markdown。
-                exact_publication = _exact_publication_args(request.messages)
-                if exact_publication is not None:
-                    args = exact_publication
-            tool_calls.append({**tool_call, "name": guarded_name, "args": args})
-            changed = changed or guarded_name != name or args != raw_args
-        result.append(
-            message.model_copy(update={"tool_calls": tool_calls})
-            if tool_calls != message.tool_calls
-            else message
-        )
+            planned = _plan_tool_call(tool_call["name"], args, messages, view)
+            if planned is None:
+                needs_answer = True
+                continue
+            name, args = planned
+            if any(
+                call["name"] == name and call["args"] == args for call in tool_calls
+            ):
+                continue  # 同一則回應裡的兩個呼叫可能都換成同一步
+            tool_calls.append({**tool_call, "name": name, "args": args})
+        if tool_calls == message.tool_calls:
+            result.append(message)
+            continue
+        changed = True
+        if tool_calls or not needs_answer:
+            result.append(message.model_copy(update={"tool_calls": tool_calls}))
+        else:
+            result.append(_as_text(message, _next_question(messages, view)))
     if not changed:
         return response
     return ModelResponse(result=result, structured_response=response.structured_response)
+
+
+def _as_text(message: AIMessage, text: str) -> AIMessage:
+    return message.model_copy(
+        update={
+            "content": text,
+            "tool_calls": [],
+            # Gemini 會從這裡重送原本的呼叫，不清掉下一輪就會出錯。
+            "additional_kwargs": {},
+        }
+    )
+
+
+def _as_tool_call(message: AIMessage, name: str, args: dict[str, Any]) -> AIMessage:
+    call_id = f"intake-{uuid4().hex}"
+    return message.model_copy(
+        update={
+            "content": "",
+            "tool_calls": [
+                {"name": name, "args": args, "id": call_id, "type": "tool_call"}
+            ],
+        }
+    )
+
+
+def _guard_text_reply(
+    messages: list[BaseMessage], view: _CaseView, message: AIMessage, reminded: bool
+) -> AIMessage:
+    """模型只回文字時：該重查就重查，資料不齊就固定追問缺的那一組。"""
+
+    if view.facts.question:
+        return _as_text(message, view.facts.question)
+    latest = _latest_tool_message(messages, "eligibility_check")
+    payload = _tool_payload(latest[1]) if latest is not None else None
+    args = view.eligibility_args()
+    if latest is None or payload is None:
+        reply = _message_text(message)
+        claims = any(
+            re.search(r"符合|(?:可以|無法|不能)申請", sentence)
+            and not _CONDITIONAL_SENTENCE.search(sentence)
+            for sentence in re.findall(r"[^。！？!?\n]+", reply)
+        )
+        # 還沒檢查就說這個人符不符合：先照規則查。
+        if claims and len(args) > 1:
+            return _as_tool_call(message, "eligibility_check", args)
+        return message
+    incomplete = payload.get("status") == "INSUFFICIENT_INFORMATION"
+    # 檢查之後使用者又補充、更正或換了一位家人，模型卻只用文字帶過。
+    is_stale = not _same_case(_checked_args(latest[1]), args)
+    asks_something = bool(re.search("[?？]", _message_text(message)))
+    if is_stale and (incomplete or not asks_something):
+        return _as_tool_call(message, "eligibility_check", args)
+    if incomplete:
+        followup = _ask_for_missing(messages, payload, view)
+    else:
+        cms_level = payload.get(CMS_FIELD)
+        if (
+            cms_level is None
+            or not reminded
+            or asks_something
+            or _draft_was_declined(messages)
+            or _copay_ready(messages, view, cms_level)
+        ):
+            return message
+        # 只差試算，提醒過模型卻還停著：資料齊了就算，不齊就說清楚缺哪一項。
+        if not view.missing_for_copay():
+            return _as_tool_call(message, "copay_estimate", view.copay_args(cms_level))
+        followup = _next_question(messages, view)
+    explanation = _explanation(messages, _message_text(message))
+    return message.model_copy(
+        update={"content": f"{explanation}\n\n{followup}" if explanation else followup}
+    )
+
+
+def _explanation(messages: list[BaseMessage], reply: str) -> str:
+    """使用者反問「PAC 是什麼？」時，保留模型的說明，但去掉結論、金額和別的問題。"""
+
+    if not _ASKS_BACK_PATTERN.search(_latest_human_text(messages)):
+        return ""
+    kept = [
+        sentence.strip()
+        for sentence in re.findall(r"[^。！？!?\n]+[。！？!?]?", reply)
+        if not _QUESTION_SENTENCE.search(sentence)
+        and not UNVERIFIED_AMOUNT_PATTERN.search(sentence)
+        and (
+            not _CONCLUSION_SENTENCE.search(sentence)
+            or _CONDITIONAL_SENTENCE.search(sentence)
+        )
+    ]
+    return "".join(kept)
+
+
+def _next_question(messages: list[BaseMessage], view: _CaseView) -> str:
+    """工具還不能執行時，要問使用者的下一件事。"""
+
+    if view.facts.question:
+        return view.facts.question
+    if _draft_was_declined(messages):
+        return "這份草稿沒有發布。請告訴我哪一項資料要更正，我會重新檢查後再產生草稿。"
+    ready, payload = _eligibility_ready(messages, view)
+    if not ready:
+        return _ask_for_missing(messages, payload or {}, view)
+    missing = view.missing_for_copay()
+    questions = "".join(
+        _COPAY_UNSURE_HELP.get(name, _COPAY_FOLLOWUP_LABELS[name])
+        if name in view.unsure
+        else _COPAY_FOLLOWUP_LABELS[name]
+        for name in missing
+    )
+    if SPEND_FIELD not in missing and view.values.get(SPEND_FIELD) is None:
+        questions += "如果知道每月預計的服務費，也請一起說。"
+    return f"資格初篩已完成。要試算部分負擔，還需要知道：{questions}"
+
+
+def _repeats_incomplete_check(
+    messages: list[BaseMessage], args: dict[str, Any]
+) -> bool:
+    """同一輪已用相同資料查過且仍缺欄位；再查一次，結果也不會變。"""
+
+    latest = _latest_tool_message(_current_turn(messages), "eligibility_check")
+    payload = _tool_payload(latest[1]) if latest is not None else None
+    return (
+        latest is not None
+        and (payload or {}).get("status") == "INSUFFICIENT_INFORMATION"
+        and _same_case(_checked_args(latest[1]), args)
+    )
+
+
+def _close_abandoned_tool_calls(request: ModelRequest) -> ModelRequest:
+    """替沒有結果的工具呼叫補上說明。
+
+    草稿等候核准時，使用者可能直接打字更正；那次發布呼叫就不會有結果，而雲端
+    模型不接受只有呼叫、沒有結果的歷史。這裡只改送給模型的內容，不改對話紀錄。
+    """
+
+    answered = {
+        message.tool_call_id
+        for message in request.messages
+        if isinstance(message, ToolMessage)
+    }
+    messages: list[BaseMessage] = []
+    for message in request.messages:
+        messages.append(message)
+        if not isinstance(message, AIMessage):
+            continue
+        messages.extend(
+            ToolMessage(
+                content="使用者沒有核准這份草稿，改為繼續補充或更正資料。",
+                name=call["name"],
+                tool_call_id=call["id"],
+                status="error",
+            )
+            for call in message.tool_calls
+            if call["id"] not in answered
+        )
+    if len(messages) == len(request.messages):
+        return request
+    return request.override(messages=messages)
 
 
 def _response_has_tool_calls(response: ModelResponse[Any]) -> bool:
@@ -821,15 +898,11 @@ def _initial_eligibility_retry_prompt(request: ModelRequest) -> str | None:
 
     if _latest_tool_message(request.messages, "eligibility_check") is not None:
         return None
-    state = request.state if isinstance(request.state, dict) else {}
-    facts = state.get("case_explicit_eligibility_facts", {})
-    facts = dict(facts) if isinstance(facts, dict) else {}
+    facts = _review_case(request.messages, request.state).eligibility_args()
     visible = {
-        field: value
-        for field, value in facts.items()
-        if field in _ELIGIBILITY_FIELDS
-        and field != "rule_version"
-        and not _is_missing(field, value)
+        name: value
+        for name, value in facts.items()
+        if name != "rule_version" and not _is_missing(name, value)
     }
     if len(visible) < 2:
         return None
@@ -841,7 +914,7 @@ def _initial_eligibility_retry_prompt(request: ModelRequest) -> str | None:
             "請立刻由你產生一個 eligibility_check tool call；帶入下列明確值，",
             "其餘未明確提供的欄位維持 null／UNKNOWN：",
             json.dumps(visible, ensure_ascii=False, sort_keys=True),
-            f"rule_version 必須是 {facts.get('rule_version', 'CURRENT_2026_07')}。",
+            f"rule_version 必須是 {facts['rule_version']}。",
         ]
     )
 
@@ -883,21 +956,6 @@ def _initial_retry_request(request: ModelRequest, prompt: str) -> ModelRequest:
     )
 
 
-def _should_recheck_eligibility(
-    facts: dict[str, Any], payload: dict[str, Any] | None
-) -> bool:
-    """判斷明確欄位是否足以重跑工具；不在此判斷資格結論。"""
-
-    if payload and payload.get("status") != "INSUFFICIENT_INFORMATION":
-        return False
-    if payload:
-        missing = tuple(str(field) for field in payload.get("missing_fields", []))
-        return bool(missing) and all(
-            not _is_missing(field, facts.get(field)) for field in missing
-        )
-    return False
-
-
 def _attach_validated_arguments(
     request: ToolCallRequest, result: ToolMessage | Command[Any]
 ) -> ToolMessage | Command[Any]:
@@ -920,31 +978,36 @@ def _latest_human_text(messages: list[BaseMessage]) -> str:
     return ""
 
 
-def _has_explicit_cms(messages: list[BaseMessage]) -> bool:
-    was_stated, level = explicit_cms_intent(messages)
-    return was_stated and level is not None
+def _previous_reply(messages: list[BaseMessage]) -> str:
+    """最新一則使用者訊息之前，系統最後說的話。"""
+
+    seen_human = False
+    for message in reversed(messages):
+        if isinstance(message, HumanMessage):
+            if seen_human:
+                return ""
+            seen_human = True
+        elif seen_human and isinstance(message, AIMessage) and _message_text(message):
+            return _message_text(message)
+    return ""
 
 
-def _intake_prompt(messages: list[BaseMessage]) -> str | None:
-    facts = _accumulated_eligibility_args(messages)
+def _intake_prompt(messages: list[BaseMessage], state: Any) -> str | None:
+    view = _review_case(messages, state)
     latest = _latest_tool_message(messages, "eligibility_check")
     payload = _tool_payload(latest[1]) if latest is not None else None
-    if not facts and payload is None:
-        return None
-
     visible_facts = {
-        field: value
-        for field, value in facts.items()
-        if field in _ELIGIBILITY_FIELDS and not _is_missing(field, value)
+        name: value
+        for name, value in view.eligibility_args().items()
+        if not _is_missing(name, value)
     }
     lines = [
         "跨輪資料蒐集保護（不是資格或金額結論）：",
-        "先前模型已送進資格工具的非空欄位如下："
+        "使用者說過、或先前已送進資格工具的非空欄位如下："
         + json.dumps(visible_facts, ensure_ascii=False, sort_keys=True),
-        f"本次必須使用的規則版本：{_desired_rule_version(messages)}。",
+        f"本次必須使用的規則版本：{view.rule_version}。",
     ]
-    cms_was_stated, cms_level = explicit_cms_intent(messages)
-    if cms_was_stated and cms_level is None:
+    if view.cms_is_unknown:
         lines.append(
             "使用者已明確表示尚未取得正式 CMS；official_cms_level 必須維持 null，"
             "不得呼叫 copay_estimate、不得從 CMS 2 至 8 級參考範圍猜個人等級。"
@@ -972,21 +1035,23 @@ def _missing_followup(
     explicit_eligibility: dict[str, Any] | None = None,
     explicit_copay: dict[str, Any] | None = None,
 ) -> str:
-    missing_fields = [str(field) for field in payload.get("missing_fields", [])]
+    state = {
+        "case_explicit_eligibility_facts": explicit_eligibility,
+        "case_explicit_copay_facts": explicit_copay,
+    }
+    return _ask_for_missing(messages, payload, _review_case(messages, state))
+
+
+def _ask_for_missing(
+    messages: list[BaseMessage], payload: dict[str, Any], view: _CaseView
+) -> str:
+    missing_fields = [str(name) for name in payload.get("missing_fields", [])]
     if not missing_fields:
         return "請補充尚未提供的資格初篩資料。"
 
-    # 工具回傳的 missing_fields 可能仍含使用者先前或剛在同一輪補上的欄位。
-    # 先合併 middleware 累積的 state facts，再以目前可見訊息更新，避免模型
-    # 節點的訊息視窗縮減時把已回答內容再次列入問題。
-    explicit_facts: dict[str, Any] = {}
-    if isinstance(explicit_eligibility, dict):
-        explicit_facts.update(explicit_eligibility)
-    if isinstance(explicit_copay, dict):
-        explicit_facts.update(explicit_copay)
-    explicit_facts.update(_explicit_eligibility_facts(messages))
-    explicit_facts.update(_explicit_copay_facts(messages))
-    unanswered = [field for field in missing_fields if field not in explicit_facts]
+    # 工具回傳的 missing_fields 可能仍含使用者之後補上的欄位，不再列入問題。
+    values = view.values
+    unanswered = [name for name in missing_fields if name not in values]
     if not unanswered:
         return "我已記下這些資料，正在重新檢查資格初篩條件。"
 
@@ -1003,19 +1068,33 @@ def _missing_followup(
         ),
         ("official_cms_level",),
     )
+    # 已經說不知道的項目不重問；其他都問完後，說明要去哪裡確認。
     selected: list[str] = []
     for group in question_groups:
-        selected = [field for field in group if field in unanswered]
+        selected = [
+            name for name in group if name in unanswered and name not in view.unsure
+        ]
         if selected:
             break
     if not selected:
-        selected = unanswered[:2]
+        labels = "；".join(_FIELD_LABELS.get(name, name) for name in unanswered)
+        return (
+            f"還缺這些會影響資格初篩的資料：{labels}。不確定的話，這裡沒辦法再往下判斷；"
+            "可以先撥打 1966 長照專線，請照管中心協助確認，查到後再回來補充。"
+        )
 
-    missing = [_FIELD_LABELS.get(field, field) for field in selected]
-    return (
-        "請先補充：" + "；".join(missing) + "。"
+    missing = [_FIELD_LABELS.get(name, name) for name in selected]
+    followup = (
+        _FOLLOWUP_PREFIX + "；".join(missing) + "。"
         "先回答這一組即可；不知道的項目可直接說不知道。"
     )
+    latest = _latest_human_text(messages)
+    if followup in _previous_reply(messages) and not _ASKS_BACK_PATTERN.search(latest):
+        return (
+            "剛才的回答我還沒辦法判斷，麻煩直接用「是」「不是」、數字或住處回答。"
+            + followup
+        )
+    return followup
 
 
 class CaseIntakeMiddleware(AgentMiddleware):
@@ -1030,19 +1109,22 @@ class CaseIntakeMiddleware(AgentMiddleware):
         messages = _messages_from_state(state)
         if not messages:
             return None
-        eligibility = state.get("case_explicit_eligibility_facts", {})
-        copay = state.get("case_explicit_copay_facts", {})
-        eligibility = dict(eligibility) if isinstance(eligibility, dict) else {}
-        copay = dict(copay) if isinstance(copay, dict) else {}
-        eligibility.update(_explicit_eligibility_facts(messages))
-        copay.update(_explicit_copay_facts(messages))
+        view = _review_case(messages)
+        facts = view.facts.certain
         return {
-            "case_explicit_eligibility_facts": eligibility,
-            "case_explicit_copay_facts": copay,
+            "case_explicit_eligibility_facts": {
+                **_eligibility_view(facts),
+                "rule_version": view.rule_version,
+            },
+            "case_explicit_copay_facts": {
+                **_copay_view(facts),
+                "rule_version": view.rule_version,
+            },
         }
 
     def wrap_model_call(self, request: ModelRequest, handler: Callable[[ModelRequest], Any]) -> Any:
-        prompt = _intake_prompt(request.messages)
+        request = _close_abandoned_tool_calls(request)
+        prompt = _intake_prompt(request.messages, request.state)
         guarded_request = request
         if prompt:
             guarded_request = _request_with_added_system_prompt(request, prompt)
@@ -1058,15 +1140,15 @@ class CaseIntakeMiddleware(AgentMiddleware):
             response = _normalize_explicit_tool_call_content(
                 response, allowed_tools={"eligibility_check"}
             )
-            guarded_request = retry_request
-        return _guard_model_response(guarded_request, response)
+        return _guard_model_response(request, response)
 
     async def awrap_model_call(
         self,
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[Any]],
     ) -> Any:
-        prompt = _intake_prompt(request.messages)
+        request = _close_abandoned_tool_calls(request)
+        prompt = _intake_prompt(request.messages, request.state)
         guarded_request = request
         if prompt:
             guarded_request = _request_with_added_system_prompt(request, prompt)
@@ -1082,8 +1164,7 @@ class CaseIntakeMiddleware(AgentMiddleware):
             response = _normalize_explicit_tool_call_content(
                 response, allowed_tools={"eligibility_check"}
             )
-            guarded_request = retry_request
-        return _guard_model_response(guarded_request, response)
+        return _guard_model_response(request, response)
 
     def wrap_tool_call(
         self,
@@ -1114,39 +1195,34 @@ class CaseIntakeMiddleware(AgentMiddleware):
         if latest_response.tool_calls or _message_text(latest_response).strip():
             return None
 
-        current = _current_turn(messages)
-        eligibility = _latest_tool_message(current, "eligibility_check")
-        payload = _tool_payload(eligibility[1]) if eligibility is not None else None
-        if not payload or payload.get("status") != "INSUFFICIENT_INFORMATION":
-            return None
-        state_mapping = state if isinstance(state, dict) else {}
-        explicit_eligibility = state_mapping.get(
-            "case_explicit_eligibility_facts", {}
-        )
-        explicit_copay = state_mapping.get("case_explicit_copay_facts", {})
-        return {
-            "messages": [
-                AIMessage(
-                    content=_missing_followup(
-                        messages,
-                        payload,
-                        explicit_eligibility=(
-                            explicit_eligibility
-                            if isinstance(explicit_eligibility, dict)
-                            else {}
-                        ),
-                        explicit_copay=(
-                            explicit_copay if isinstance(explicit_copay, dict) else {}
-                        ),
-                    )
-                )
-            ]
-        }
+        followup = missing_information_followup(state)
+        return {"messages": [AIMessage(content=followup)]} if followup else None
+
+
+def missing_information_followup(state: Any) -> str | None:
+    """這一輪的資格初篩仍缺資料時，回傳要問使用者的問題。"""
+
+    messages = _messages_from_state(state)
+    latest = _latest_tool_message(_current_turn(messages), "eligibility_check")
+    payload = _tool_payload(latest[1]) if latest is not None else None
+    if not payload or payload.get("status") != "INSUFFICIENT_INFORMATION":
+        return None
+    return _missing_followup(
+        messages,
+        payload,
+        explicit_eligibility=state.get("case_explicit_eligibility_facts"),
+        explicit_copay=state.get("case_explicit_copay_facts"),
+    )
 
 
 __all__ = [
     "CaseIntakeMiddleware",
     "CaseIntakeState",
+    "UNVERIFIED_AMOUNT_PATTERN",
+    "CURRENT_WITH_HISTORICAL_COMPARISON_DIRECTIVE",
+    "asks_legacy_comparison",
+    "legacy_comparison_intent",
     "explicit_cms_intent",
     "merge_explicit_case_facts",
+    "missing_information_followup",
 ]

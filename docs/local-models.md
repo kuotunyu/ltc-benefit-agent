@@ -53,4 +53,4 @@ uv run --group model python scripts\prepare_f1_ollama.py `
 
 Windows 轉檔時必須明確使用 uv-managed Python 3.11，且 converter subprocess 要移除繼承的 `VIRTUAL_ENV`；CUDA DLL 搜尋只限已下載的 llama.cpp binary 目錄，避免遞迴掃到 Windows 不可讀路徑。這兩項已寫入準備腳本與回歸測試。
 
-官方 tokenizer chat template 會把工具結果包成 `{"name": 工具名, "content": 結果}`；Ollama Modelfile 因此必須在 `<tool_response>` 同時輸出 `.ToolName` 與 `.Content`。舊模板只放內容時，實測會在第一個工具結果後產生空白回覆。修正模板、加入確定性 workflow 接續與保守 intake 後，最終固定集端到端為 20 / 20、需試算題金額 13 / 13、PII 洩漏為 0；這只是 20 題固定診斷結果，仍只適合作為研究／可選地端模式，不應宣稱已可無人監督。
+官方 tokenizer chat template 會把工具結果包成 `{"name": 工具名, "content": 結果}`；Ollama Modelfile 因此必須在 `<tool_response>` 同時輸出 `.ToolName` 與 `.Content`。舊模板只放內容時，實測會在第一個工具結果後產生空白回覆。修正模板、加入確定性 workflow 接續與保守 intake 後，最終固定集端到端為 20 / 20、需試算題金額 13 / 13、PII 洩漏為 0；這是 2026-07-22 程式的 20 題固定診斷結果，之後的修改沒有重跑，仍只適合作為研究／可選地端模式，不應宣稱已可無人監督。

@@ -2,24 +2,24 @@
 
 from __future__ import annotations
 
-import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from threading import Lock
 from typing import Any, Literal, Mapping
 
-from langchain_core.messages import AIMessage, BaseMessage
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    ToolMessage,
+)
 from langgraph.types import Command
 
 from .factory import AgentRuntime
-from .intake import merge_explicit_case_facts
+from .intake import UNVERIFIED_AMOUNT_PATTERN, merge_explicit_case_facts
 from .privacy import redact_text, redact_value
 
 
 Decision = Literal["approve", "reject"]
-_UNVERIFIED_AMOUNT_PATTERN = re.compile(
-    r"(?:NT\s*\$|新臺幣|\d[\d,]*(?:\.\d+)?\s*元|\d+(?:\.\d+)?\s*%)",
-    re.IGNORECASE,
-)
 _UNVERIFIED_AMOUNT_MESSAGE = (
     "系統沒有採用模型自行產生、尚未經工具驗證的金額。"
     "請繼續回答尚未補齊的資料；若要試算，請提供正式 CMS、福利身分類別、"
@@ -40,11 +40,17 @@ def _message_text(message: BaseMessage) -> str:
     return "".join(parts)
 
 
+_DROPPED_DRAFT_NOTICE = (
+    "（剛才等你核准的草稿已經收回。需要的話，請說「請重新產生報告」。）"
+)
+
+
 @dataclass(frozen=True, slots=True)
 class AgentTurnResult:
     thread_id: str
     state: Mapping[str, Any]
     interrupts: tuple[Any, ...]
+    draft_was_dropped: bool = False
 
     @property
     def awaiting_approval(self) -> bool:
@@ -62,6 +68,12 @@ class AgentTurnResult:
 
     @property
     def latest_text(self) -> str:
+        text = self._reply_text()
+        if text and self.draft_was_dropped:
+            return f"{text}\n\n{_DROPPED_DRAFT_NOTICE}"
+        return text
+
+    def _reply_text(self) -> str:
         preview = self.pending_report_preview
         if preview is not None:
             if "CMS 未知：僅提供額度參考" in preview:
@@ -73,7 +85,12 @@ class AgentTurnResult:
             return "補助試算報告草稿已產生，請檢查資格與金額後決定是否核准。"
         messages = self.state.get("messages", [])
         for message in reversed(messages):
-            if isinstance(message, BaseMessage) and message.type in {"ai", "tool"}:
+            if isinstance(message, HumanMessage):
+                break  # 這一輪沒有回覆；不拿上一輪的話充數
+            if isinstance(message, AIMessage) or (
+                # 其他工具的結果是給程式讀的 JSON，不能直接給使用者看。
+                isinstance(message, ToolMessage) and message.name == "publish_report"
+            ):
                 text = _message_text(message)
                 if text:
                     is_published_report = bool(
@@ -85,7 +102,7 @@ class AgentTurnResult:
                     if (
                         isinstance(message, AIMessage)
                         and not is_published_report
-                        and _UNVERIFIED_AMOUNT_PATTERN.search(text)
+                        and UNVERIFIED_AMOUNT_PATTERN.search(text)
                     ):
                         return _UNVERIFIED_AMOUNT_MESSAGE
                     return text
@@ -118,6 +135,9 @@ class BenefitAgentService:
     def send_message(self, thread_id: str, text: str) -> AgentTurnResult:
         sanitized = redact_text(text)
         config = self._config(thread_id)
+        with self._pending_lock:
+            # 使用者改用打字更正時，先前等核准的草稿就作廢，不能再被核准。
+            had_draft = self._pending_previews.pop(thread_id, None) is not None
         snapshot = self.runtime.graph.get_state(config)
         previous = getattr(snapshot, "values", {})
         previous = previous if isinstance(previous, Mapping) else {}
@@ -145,6 +165,8 @@ class BenefitAgentService:
                 with self._pending_lock:
                     self._pending_previews[thread_id] = preview
                     self._published_reports.pop(thread_id, None)
+        elif had_draft:
+            normalized = replace(normalized, draft_was_dropped=True)
         return normalized
 
     @staticmethod

@@ -2,10 +2,10 @@
 
 [![CI](https://github.com/kuotunyu/ltc-benefit-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/kuotunyu/ltc-benefit-agent/actions/workflows/ci.yml)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
-![Tests](https://img.shields.io/badge/Tests-643%20passed-success)
+![Tests](https://img.shields.io/badge/Tests-972%20passed-success)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-> **狀態：Frozen / Portfolio Complete（2026-08-20）** — `v0.2.0` 已完成 current-truth、發布與公開展示驗收；後續只保留官方來源監測與必要安全維護。
+> **狀態：Frozen / Portfolio Complete（2026-08-20）** — `v0.2.0` 已完成 current-truth、發布與公開展示驗收；後續只保留官方來源監測、必要安全維護，以及實際使用時發現的錯誤修正（最近一次：2026-12，對話辨識）。
 
 我在陪伴家人理解長照申請流程時，發現真正困難的往往不是缺少資訊，而是規則散落、版本混淆，以及試算結果難以核對。我希望把這段經驗整理成一個可稽核的開源作品：讓對話協助釐清需求，讓確定性程式負責資格初篩與金額計算，並把最終決定清楚留給照管中心與人工覆核。
 
@@ -30,7 +30,7 @@
 3. **全文 PII 遮蔽與隱私保護**：
    針對臺灣身分證、電話與標示姓名等支援類型，使用者輸入、工具調用參數與稽核紀錄會在模型邊界前遮蔽；公開操作仍禁止輸入真實個資。
 4. **人工審核 (Human-in-the-Loop) 逐字鎖定**：
-   試算報告草稿經由人工審核後發布，核准發布之內容與預覽草稿逐字簽章一致，防止中途竄改。
+   試算報告草稿會逐項列出採用的資料供核對，經由人工審核後發布；核准發布之內容與預覽草稿逐字簽章一致，防止中途竄改。
 
 ---
 
@@ -93,7 +93,7 @@ sequenceDiagram
 | **12B 地端基準 Adapter** | 跨模型能力對照基準 | 3 / 20 | **20 / 20** | **13 / 13** | **0 筆** |
 | **雲端歷史基線** | 商業 API 對照組 | 7 / 20 | 基線未重跑 | 12 / 13 | 0 筆 |
 
-*註：643 項單元與整合測試全數通過，詳細評測細目請參閱 [eval/results/local-models-v3.json](eval/results/local-models-v3.json)。表中 PII 數字只代表固定診斷集，不代表公開環境的零風險保證。*
+*註：972 項單元與整合測試全數通過，詳細評測細目請參閱 [eval/results/local-models-v3.json](eval/results/local-models-v3.json)。表中成績量測於 2026-07-22 的程式，之後的修改沒有用真實模型重跑；其中 S04、S08 兩題要求第一輪就問到福利身分、外籍看護等項目，而現行程式一次只問一組資料，所以現行版本不能直接沿用這個分數。表中 PII 數字只代表固定診斷集，不代表公開環境的零風險保證。*
 
 ---
 
@@ -132,7 +132,7 @@ sequenceDiagram
 
 需求：Python 3.11+、`uv`。
 
-### 1. 安裝依賴與執行測試 (643 passed)
+### 1. 安裝依賴與執行測試 (972 passed)
 
 ```powershell
 uv sync --locked
