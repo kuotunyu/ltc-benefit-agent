@@ -183,7 +183,7 @@ def test_space_metadata_and_install_entrypoint_are_complete() -> None:
     frontmatter = readme.split("---", 2)[1]
     for required in (
         "sdk: gradio",
-        "sdk_version: 6.20.0",
+        "sdk_version: 6.33.1",
         'python_version: "3.11"',
         "app_file: app.py",
         "fullWidth: true",

@@ -75,7 +75,7 @@ Push 後檢查：
 
 ## 4. Hugging Face Space 建立與設定
 
-建立 Gradio Space 後，使用此 repo 的根目錄內容。根目錄 README metadata 已指定 Python 3.11、Gradio 6.20.0 與 `app.py`。
+建立 Gradio Space 後，使用此 repo 的根目錄內容，README 改用 `deploy/space/README.md`；其 metadata 已指定 Python 3.11、Gradio 6.33.1 與 `app.py`。
 
 在 Space Settings 設定：
 
