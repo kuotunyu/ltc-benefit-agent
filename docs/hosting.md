@@ -25,7 +25,7 @@ uv export --locked --format requirements.txt --no-dev --no-emit-project `
 
 `deploy/space/README.md` 已指定：
 
-- SDK：Gradio 6.20.0。
+- SDK：Gradio 6.33.1。
 - Python：3.11。
 - App file：`app.py`。
 - `fullWidth: true`、`header: mini`。
