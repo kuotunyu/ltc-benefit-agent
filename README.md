@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/kuotunyu/ltc-benefit-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/kuotunyu/ltc-benefit-agent/actions/workflows/ci.yml)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
-![Tests](https://img.shields.io/badge/Tests-586%20passed-success)
+![Tests](https://img.shields.io/badge/Tests-643%20passed-success)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 > **狀態：Frozen / Portfolio Complete（2026-08-20）** — `v0.2.0` 已完成 current-truth、發布與公開展示驗收；後續只保留官方來源監測與必要安全維護。
@@ -12,6 +12,8 @@
 本專案為具備確定性防禦與可驗證性的台灣長照 2.0 資格初篩與補助試算 Agent。系統遵守「模型負責自然語言對話與意圖理解，Python 負責資格與金額計算，人類專家 (HITL) 負責最終核准」的安全原則，以降低模型幻覺引發的金額誤算與越權承諾風險。
 
 > **免責聲明**：本專案僅供初步試算與學術研究，非正式資格核定或法律、醫療建議；最終資格與金額以照管中心、地方主管機關與 1966 專線核定為準。
+
+> **資料流向**：線上 Demo 與本機的雲端模式會把你輸入的內容送到 Google Gemini API 產生回覆，支援類型的個資會先遮蔽。程式不會把內容寫入檔案，對話只暫存在伺服器記憶體：按「重新評估另一位家人」會清除；直接關閉分頁不會立刻清除，最晚在服務重啟時消失。線上 Demo 一次最多輸入 1,000 字，並有所有訪客共用的使用次數上限。
 
 [線上 Demo](https://huggingface.co/spaces/steven0226/ltc-benefit-agent) · [Deployment lineage](https://github.com/kuotunyu/ltc-benefit-agent/blob/main/docs/deployment-lineage.md) · [v0.2.0 Release](https://github.com/kuotunyu/ltc-benefit-agent/releases/tag/v0.2.0)
 
@@ -91,7 +93,7 @@ sequenceDiagram
 | **12B 地端基準 Adapter** | 跨模型能力對照基準 | 3 / 20 | **20 / 20** | **13 / 13** | **0 筆** |
 | **雲端歷史基線** | 商業 API 對照組 | 7 / 20 | 基線未重跑 | 12 / 13 | 0 筆 |
 
-*註：586 項單元與整合測試全數通過，詳細評測細目請參閱 [eval/results/local-models-v3.json](eval/results/local-models-v3.json)。表中 PII 數字只代表固定診斷集，不代表公開環境的零風險保證。*
+*註：643 項單元與整合測試全數通過，詳細評測細目請參閱 [eval/results/local-models-v3.json](eval/results/local-models-v3.json)。表中 PII 數字只代表固定診斷集，不代表公開環境的零風險保證。*
 
 ---
 
@@ -130,7 +132,7 @@ sequenceDiagram
 
 需求：Python 3.11+、`uv`。
 
-### 1. 安裝依賴與執行測試 (586 passed)
+### 1. 安裝依賴與執行測試 (643 passed)
 
 ```powershell
 uv sync --locked

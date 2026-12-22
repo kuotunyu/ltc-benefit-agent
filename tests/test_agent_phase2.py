@@ -24,7 +24,12 @@ from ltc_benefit_agent.agent.intake import (
     explicit_cms_intent,
     merge_explicit_case_facts,
 )
-from ltc_benefit_agent.agent.privacy import SafeAuditLogger, redact_text
+from ltc_benefit_agent.agent.privacy import (
+    SafeAuditLogger,
+    build_pii_middleware,
+    redact_text,
+    redact_value,
+)
 from ltc_benefit_agent.agent.reports import (
     ReportPublicationRejected,
     ReportRegistry,
@@ -34,6 +39,8 @@ from ltc_benefit_agent.agent.service import AgentTurnResult, BenefitAgentService
 from ltc_benefit_agent.agent.toolset import build_tool_bundle
 from ltc_benefit_agent.agent.workflow import (
     CURRENT_WITH_HISTORICAL_COMPARISON_DIRECTIVE,
+    MAX_MODEL_CALLS_PER_TURN,
+    MODEL_CALL_LIMIT_MESSAGE,
     _explicit_compare_legacy,
 )
 from ltc_benefit_agent.tools.copay import WelfareCategory
@@ -666,6 +673,43 @@ class CrossTurnSkippingModel(BaseChatModel):
         return ChatResult(generations=[ChatGeneration(message=message)])
 
 
+class EndlessToolModel(BaseChatModel):
+    """每次都再呼叫一次工具，永遠不收尾。"""
+
+    call_count: int = 0
+
+    @property
+    def _llm_type(self) -> str:
+        return "endless-tool-test-model"
+
+    def bind_tools(
+        self, tools: Sequence[BaseTool | dict[str, Any]], **kwargs: Any
+    ) -> "EndlessToolModel":
+        del tools, kwargs
+        return self
+
+    def _generate(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: Any = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        del messages, stop, run_manager, kwargs
+        self.call_count += 1
+        message = AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "name": "faq_search",
+                    "args": {"query": "申請流程"},
+                    "id": f"endless-{self.call_count}",
+                }
+            ],
+        )
+        return ChatResult(generations=[ChatGeneration(message=message)])
+
+
 def settings() -> AgentSettings:
     return AgentSettings(
         provider=AgentProvider.GEMINI,
@@ -685,6 +729,77 @@ def test_redaction_covers_supported_taiwan_pii() -> None:
     assert redacted.count("[REDACTED_") == 4
     official_url = "https://law.moj.gov.tw/LawGetFile.ashx?FileId=0000398330&lan=C"
     assert redact_text(official_url) == official_url
+
+
+@pytest.mark.parametrize(
+    ("secret", "label"),
+    [
+        ("02-2345-6789", "PHONE"),
+        ("(02)2345-6789", "PHONE"),
+        ("（02）2345-6789", "PHONE"),
+        ("(02)23456789", "PHONE"),
+        ("04-2234-5678", "PHONE"),
+        ("02 2555 1234", "PHONE"),
+        ("0225551234", "PHONE"),
+        ("037-123456", "PHONE"),
+        ("049-2345678", "PHONE"),
+        ("0800-000-000", "PHONE"),
+        ("+886 912-345-678", "PHONE"),
+        ("+886912345678", "PHONE"),
+        ("+886-2-2345-6789", "PHONE"),
+        ("0912 34 5678", "PHONE"),
+        ("0912-3456-78", "PHONE"),
+        ("0912.345.678", "PHONE"),
+        ("０９１２３４５６７８", "PHONE"),
+        ("０２－２３４５－６７８９", "PHONE"),
+        ("Ａ１２３４５６７８９", "TAIWAN_ID"),
+        ("a123456789", "TAIWAN_ID"),
+        ("A-123456789", "TAIWAN_ID"),
+        ("A800000014", "TAIWAN_ID"),
+        ("AB12345678", "TAIWAN_ID"),
+    ],
+)
+def test_redaction_covers_common_phone_and_id_formats(secret: str, label: str) -> None:
+    # 全形標點與其他文字要維持原樣，只換掉號碼本身。
+    text = f"媽媽８２歲（失智），聯絡：{secret}，謝謝！"
+    masked = f"媽媽８２歲（失智），聯絡：[REDACTED_{label}]，謝謝！"
+    assert redact_text(text) == masked
+
+    found = [
+        text[match["start"] : match["end"]]
+        for middleware in build_pii_middleware()
+        for match in middleware.detector(text)
+    ]
+    assert found == [secret]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "服務費 18000 元",
+        "CMS 4 級，18,000",
+        "2026-07-01",
+        "2026-07-01 2026-08-01",
+        "2022-02-01 至 2026-07-01",
+        "82 歲 8 個月 1966",
+        "https://law.moj.gov.tw/LawClass/LawGetFile.ashx?FileId=0000398330&lan=C",
+        "https://law.moj.gov.tw/LawClass/LawOldVer.aspx"
+        "?lnndate=20220120&lser=001&pcode=L0070059",
+        "https://1966.gov.tw/ltc/cp-6533-70777-207.html",
+        "report-3fa85f64-5717-4562-b3fc-2c963f66afa6",
+    ],
+)
+def test_redaction_keeps_amounts_dates_and_official_links(text: str) -> None:
+    assert redact_text(text) == text
+
+
+@pytest.mark.parametrize(
+    "report_id", ["a123456789abcdef0123", "ab12345678abcdef0123", "0912345678abcdef0123"]
+)
+def test_redaction_keeps_report_ids_that_look_like_pii(report_id: str) -> None:
+    assert redact_value({"report_id": report_id}) == {"report_id": report_id}
+    # 只排除夠長的十六進位字串；英文字後面直接接手機號碼仍要遮蔽。
+    assert redact_text("LINE0912345678") == "LINE[REDACTED_PHONE]"
 
 
 def test_unapproved_model_money_is_blocked_but_published_report_is_returned() -> None:
@@ -816,6 +931,12 @@ def test_workflow_guard_continues_three_stalled_stages_until_hitl() -> None:
     assert pending.pending_report_preview is not None
     assert "NT$ 11,583" in pending.pending_report_preview
     assert pending.state["workflow_guard_nudge_count"] == 3
+    # 這是最長的正常一輪；續跑的呼叫也要計入，且離單輪上限至少一倍。
+    counted = service.runtime.graph.get_state(
+        {"configurable": {"thread_id": "thread-workflow-guard"}}
+    ).values["thread_model_call_count"]
+    assert counted == len(model.seen_system_prompts)
+    assert counted * 2 <= MAX_MODEL_CALLS_PER_TURN
     prompts = "\n".join(model.seen_system_prompts)
     assert "eligibility_check 已完成" in prompts
     tool_messages = [
@@ -828,6 +949,23 @@ def test_workflow_guard_continues_three_stalled_stages_until_hitl() -> None:
         "copay_estimate",
         "build_report_draft",
     ]
+
+
+def test_endless_tool_calls_end_the_turn_with_a_readable_message() -> None:
+    model = EndlessToolModel()
+    service = BenefitAgentService(
+        build_agent_runtime(settings=settings(), model=model)
+    )
+
+    stopped = service.send_message("thread-endless", "想了解申請流程")
+
+    assert model.call_count == MAX_MODEL_CALLS_PER_TURN
+    assert not stopped.awaiting_approval
+    assert stopped.latest_text == MODEL_CALL_LIMIT_MESSAGE
+
+    # 上限以單輪計算，下一輪可以繼續同一段對話。
+    service.send_message("thread-endless", "再查一次")
+    assert model.call_count == 2 * MAX_MODEL_CALLS_PER_TURN
 
 
 def test_workflow_guard_builds_reference_report_without_guessing_unknown_cms() -> None:

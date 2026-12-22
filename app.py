@@ -20,4 +20,12 @@ if __name__ == "__main__":
     host = os.getenv("GRADIO_SERVER_NAME", "0.0.0.0" if os.getenv("SPACE_ID") else "127.0.0.1")
     port = configured_port()
     ensure_port_available(host, port)
-    demo.queue().launch(server_name=host, server_port=port, css=CSS, footer_links=[])
+    demo.queue().launch(
+        server_name=host,
+        server_port=port,
+        css=CSS,
+        footer_links=[],
+        run_history=False,
+        max_file_size=1,
+        state_session_capacity=1_000,
+    )

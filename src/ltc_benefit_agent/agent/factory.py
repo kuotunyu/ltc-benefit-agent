@@ -18,7 +18,7 @@ from .config import AgentProvider, AgentSettings
 from .intake import CaseIntakeMiddleware
 from .privacy import SafeAuditLogger, build_pii_middleware
 from .toolset import ToolBundle, build_tool_bundle
-from .workflow import WorkflowContinuationMiddleware
+from .workflow import TurnModelCallLimitMiddleware, WorkflowContinuationMiddleware
 
 
 SYSTEM_PROMPT = """你是台灣長照服務資格與額度初步評估 Agent。
@@ -141,6 +141,9 @@ def build_agent_runtime(
             # after_model hooks 以反向順序執行；放在 HITL 後方，讓 workflow
             # 產生的 publish_report tool call 仍會經過人工確認點。
             WorkflowContinuationMiddleware(),
+            # 放在最後，after_model 才會最先執行；WorkflowContinuationMiddleware
+            # 要求重跑模型時會略過前面的 hooks，放在前面會漏算。
+            TurnModelCallLimitMiddleware(),
         ],
         checkpointer=checkpointer or InMemorySaver(),
         name="ltc-benefit-agent",
