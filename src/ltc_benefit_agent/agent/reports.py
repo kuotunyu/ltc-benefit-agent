@@ -18,6 +18,7 @@ from ltc_benefit_agent.tools.eligibility import (
     EligibilityInput,
     EligibilityResult,
     EligibilityStatus,
+    ResidenceStatus,
     assess_eligibility,
 )
 from ltc_benefit_agent.tools.faq_search import FaqSearchResult
@@ -93,6 +94,66 @@ def _eligibility_section(result: EligibilityResult) -> list[str]:
     ]
 
 
+_RESIDENCE_LABELS = {
+    ResidenceStatus.COMMUNITY: "住家裡",
+    ResidenceStatus.GROUP_HOME: "團體家屋",
+    ResidenceStatus.RESIDENTIAL_INSTITUTION: "住宿式機構",
+}
+
+_WELFARE_LABELS = {
+    WelfareCategory.FIRST: "第一類（低收入戶）",
+    WelfareCategory.SECOND: "第二類（中低收入戶）",
+    WelfareCategory.THIRD: "第三類（一般戶）",
+}
+
+
+def _inputs_section(
+    facts: EligibilityInput,
+    welfare_category: WelfareCategory | None,
+    has_foreign_caregiver: bool | None,
+    planned_spend: int | None,
+) -> list[str]:
+    """列出實際採用的資料，核准的人才看得出系統有沒有讀錯。"""
+
+    unknown = "未提供"
+
+    def yes_no(value: bool | None, yes: str, no: str) -> str:
+        return unknown if value is None else yes if value else no
+
+    months = facts.impairment_duration_months
+    cms = facts.official_cms_level
+    rows = [
+        ("年齡", unknown if facts.age is None else f"{facts.age} 歲"),
+        ("原住民", yes_no(facts.indigenous, "是", "否")),
+        ("身心障礙證明", yes_no(facts.has_disability_certificate, "有", "沒有")),
+        ("醫師確診失智", yes_no(facts.has_dementia_diagnosis, "是", "否")),
+        ("PAC（急性後期照護）個案", yes_no(facts.is_pac_case, "是", "否")),
+        ("生活需要他人協助", yes_no(facts.has_functional_impairment, "需要", "不需要")),
+        ("需要協助已持續", unknown if months is None else f"{months} 個月"),
+        ("住處", _RESIDENCE_LABELS.get(facts.residence_status, unknown)),
+        ("正式 CMS", unknown if cms is None else f"第 {cms} 級"),
+    ]
+    if cms is not None:
+        welfare = unknown if welfare_category is None else _WELFARE_LABELS[welfare_category]
+        rows.extend(
+            [
+                ("福利類別", welfare),
+                ("外籍家庭看護", yes_no(has_foreign_caregiver, "有", "沒有")),
+                (
+                    "每月預計服務費",
+                    unknown if planned_spend is None else _money(planned_spend),
+                ),
+            ]
+        )
+    return [
+        "## 採用的資料（請核對）",
+        "",
+        "以下是從對話讀到、用來初篩與試算的資料；如有錯誤，請先更正再核准。",
+        "",
+        *(f"- {label}：{value}" for label, value in rows),
+    ]
+
+
 def _copay_section(result: CopayResult) -> list[str]:
     basis_note = (
         "依使用者提供的預計服務費"
@@ -155,6 +216,10 @@ def render_report(
         "# 長照服務資格與補助初步建議書",
         "",
         *_eligibility_section(eligibility),
+        "",
+        *_inputs_section(
+            eligibility_input, welfare_category, has_foreign_caregiver, planned_spend
+        ),
         "",
         "## 規則版本",
         "",
