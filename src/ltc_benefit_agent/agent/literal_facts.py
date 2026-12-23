@@ -18,6 +18,25 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from .aids import (
+    AID_NAMES,
+    ALLOWANCE_NAME,
+    Aids,
+    allowance_answer,
+    forget_what_changed,
+    is_bare_answer,
+    is_plain_update,
+    leaves_quota_alone,
+    names_only_the_nationality,
+    is_unchanged,
+    mentions_unknown_allowance,
+    settle_the_rest,
+    settles_quota,
+    forget_who_receives,
+    has_reading,
+    quota_answer,
+    read_aids,
+)
 from .relatives import COMPANION, PERSON, Sentence, attribute, is_only_naming, people_in
 
 
@@ -78,9 +97,12 @@ _EVIDENCE_PATTERNS: dict[str, re.Pattern[str]] = {
         r"|(?:評|核定|等級)[^,。;!?\d]{0,8}[2-8](?!\d|個|歲|年|月|天|次|分|萬|千|元)",
         re.IGNORECASE,
     ),
-    WELFARE_FIELD: re.compile(r"低收|一般戶|一般家庭|第[一二三123]類|清寒"),
+    # 只說領生活津貼或生活補助，還分不出是哪一類，要再問。
+    WELFARE_FIELD: re.compile(
+        r"低收(?!入?戶?老人)|一般戶|一般家庭|第[一二三123]類|清寒|[較比](?:高|低)的?(?:那一?)?級"
+    ),
     CAREGIVER_FIELD: re.compile(
-        r"外籍|外看|外勞|移工|看護|幫傭|印尼|越南|菲律賓|泰籍|外傭|[菲印]傭"
+        r"外籍|外國籍|外看|外勞|移工|看護|幫傭|印尼|越南|菲律賓|泰籍|外傭|[菲印泰越]傭|特照津貼"
     ),
     SPEND_FIELD: re.compile(
         rf"(?:服務費|預計服務|費用|預算|額度)[^,。;!?\d]{{0,8}}\d|{_NUMBER}[萬千元塊]"
@@ -106,7 +128,7 @@ _TOPIC_PATTERNS: dict[str, re.Pattern[str]] = {
         r"C\.?M\.?S|等級|核定|評[估定級過]|複評|[2-8二三四五六七八]級", re.IGNORECASE
     ),
     WELFARE_FIELD: re.compile(
-        rf"{_EVIDENCE_PATTERNS[WELFARE_FIELD].pattern}|福利|補助身[分份]|[哪幾]一?類"
+        rf"{_EVIDENCE_PATTERNS[WELFARE_FIELD].pattern}|福利|補助身[分份]|[哪幾]一?類|低收"
     ),
     CAREGIVER_FIELD: re.compile(
         rf"{_EVIDENCE_PATTERNS[CAREGIVER_FIELD].pattern}|回國|逃跑"
@@ -124,6 +146,15 @@ _CHANGE_CUE = re.compile(
     r"[不沒未非無錯]|更正|其實|取消|過期|回國|逃跑|結案|後來|改|變|搬|換"
     r"|住(?:進|在|到)?[^,。]{0,6}(?:機構|安養|養護|療養|老人院|之家|團體家屋|團屋)"
 )
+
+_AID_TOPICS = frozenset({CAREGIVER_FIELD, WELFARE_FIELD, "has_disability_certificate"})
+# 同一個短句還說了看護、福利類別或證明，就不能只當成在說補助。
+_MORE_THAN_AID = re.compile(r"看護|外看|一般戶|清寒|類|證明|手冊|低收(?!入?戶?老人)")
+# read_message 的 asked 裡，代表系統剛問了有沒有領生活津貼或生活補助。
+ALLOWANCE_ASKED = "allowance"
+# 剛問了外籍看護、外籍幫傭或特別照顧津貼；舊制的問題不含幫傭。
+QUOTA_ASKED = "quota"
+LEGACY_QUOTA_ASKED = "legacy_quota"
 
 # 說到另一位家人的這些欄位，多半就是要評估他；住處則常常只是順口提到。
 _DECIDING_FIELDS = frozenset({AGE_FIELD, NEED_FIELD})
@@ -150,6 +181,8 @@ _CMS_RANGE = re.compile(
 # 做得到、但有人幫忙更好，算不需要協助；做得到但很慢、希望有人幫，算需要協助。
 _ALONE = r"(?:基本上)?(?:可以自己|自己可以)(?:進行|完成|做|來)?,?但是?"
 _SETTLED_PHRASES = (
+    # 「忘了說我們是中低收入戶」是在補充，不是不知道。
+    (re.compile(r"(?:忘記|忘了|忘)(?:要|跟[你您]|了)*(?:說|講|提|補充|告訴[你您]?)了?"), ","),
     (re.compile(rf"{_ALONE}如?果?有人(?:幫忙|幫助|協助)會?更好"), "不需要協助"),
     (re.compile(rf"{_ALONE}做?得?很慢,?希望有人(?:幫忙|幫助|協助)"), "需要協助"),
 )
@@ -253,6 +286,8 @@ _ATOMS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
         # 身分
         ("age", r"(?:年齡(?:是|:)?|剛滿)?(\d{1,3})歲(?!以|時|的時|那|起|才|後|前|左)"),
         ("indigenous", r"原住民(?:身[分份])?"),
+        # 領哪些補助、有沒有幫傭由 aids.py 判讀，這裡只要認得名稱。
+        ("aid", rf"(?:領有?了?|在領)?(?:{AID_NAMES})"),
         ("disability", r"(?:身心障礙|身障|殘障)(?:證明|手冊)?"),
         ("dementia_confirmed", r"(?:經?醫[師生])?已?確診(?:為|有)?失智症?者?"),
         ("dementia_diagnosis", r"失智症?的?診斷"),
@@ -269,8 +304,9 @@ _ATOMS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
         # 福利類別
         (
             "welfare_name",
-            r"(?:(?:長照|福利)?(?:身[分份]|類別)(?:是|為|:)?)?(?:長照)?"
-            r"(中低收(?:入戶?)?|低收(?:入戶?)?|一般戶)",
+            r"(?:(?:長照|福利)?(?:身[分份]|類別)(?:是|為|:)?)?"
+            r"((?:長照)?(?:中低收(?:入戶?)?|低收(?:入戶?)?|一般戶))(?!老人|入)"
+            r"(?:家庭|的?(?:證明|資格|身[分份]))?",
         ),
         (
             "welfare_class",
@@ -284,15 +320,15 @@ _ATOMS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
         (
             "yes",
             r"(?:上個?月|最近|剛剛?|上週|這個?月)?(?:有|已經?)?(?:聘請?|請|雇|僱)了(?:[一1]?[位個名])?"
-            r"|(?:領有|具有|聘僱|雇用|僱用|聘請|是|有)(?:聘僱|雇用|僱用|聘請|聘|請)?",
+            r"|(?:領有|有領|具有|聘僱|雇用|僱用|聘請|是|有)(?:聘僱|雇用|僱用|聘請|聘|請)?",
         ),
         ("colon", r":"),
         (
             "filler",
             rf"實際資料:?|屬於?|我們家?|我?的?家人|長輩|個案|我?的?(?:{PERSON})|她|他"
-            r"|今年|現在|目前|後來|已經?|先[用以]|來?算$"
-            r"|(?:剛剛?)?查到了?|照管中心|核定|一般身[分份]"
-            r"|(?:請)?(?:用|依|以)?(?:2022|2026)?年?(?:舊制|現制)(?:來)?(?:看|評估|試算)?"
+            r"|今年|現在|目前|其實|後來|已經?|先[用以]|來?算$"
+            r"|(?:剛剛?)?查到了?|照管中心|(?:戶籍地?|區|鄉|鎮|市)?公所|列冊的?|通過了?|因為|核定|一般身[分份]"
+            r"|(?:請)?(?:改成?|換成?)?(?:用|依|以|成)?(?:2022|2026)?年?(?:的)?(?:舊制|現制|新制)(?:來)?(?:看|評估|試算)?"
             r"|另外|還有|更正(?:一下)?:?|了$",
         ),
     )
@@ -315,7 +351,11 @@ _VALUE_ATOMS = {
     "cms_level", "cms_unknown", "spend", "home", "institution", "group_home",
     "need", "no_need", "weak_need", "duration", "age", "welfare_name", "welfare_class",
 }  # fmt: skip
-_WELFARE_NAMES = {"中低收": "SECOND", "低收": "FIRST", "一般戶": "THIRD"}
+# 辦法第 14 條：列冊的低收入戶和中低收入戶都是第一類；「長照中低收入戶」是第二類的舊名稱。
+_WELFARE_NAMES = {
+    "低收": "FIRST", "長照低收": "FIRST", "中低收": "FIRST", "長照中低收": "SECOND",
+    "一般戶": "THIRD", "長照一般戶": "THIRD",
+}  # fmt: skip
 _WELFARE_CLASSES = {
     "一": "FIRST", "1": "FIRST",
     "二": "SECOND", "2": "SECOND",
@@ -323,7 +363,7 @@ _WELFARE_CLASSES = {
 }  # fmt: skip
 # 身心障礙證明和健保也有「第幾類」；沒寫「福利」時，要和 CMS、看護或服務費一起出現，
 # 而且同一句沒有說領有證明。
-_COPAY_CONTEXT = re.compile(r"CMS|外籍|外看|服務費|預計服務", re.IGNORECASE)
+_COPAY_CONTEXT = re.compile(r"CMS|外籍|外看|服務費|預計服務|特照津貼|生活(?:津貼|補助)", re.IGNORECASE)
 _COST_CONTEXT = re.compile(r"外籍|外看|服務費|預計服務")
 _OTHER_CLASS_CONTEXT = re.compile(r"障|手冊|證明|健保|傷病|[輕中重極]度")
 _NEGATED_CLAUSE = re.compile(r"(?:沒有?|無|不是|非)[^,。;]*")
@@ -371,10 +411,17 @@ class CaseFacts:
     seen: frozenset[str] = frozenset()  # 評估過的人
     age: int | None = None
     person: str | None = None
+    # 使用者說過有沒有的外籍看護、外籍幫傭和各種津貼；見 aids.py。
+    aids: Aids = field(default_factory=dict)
+    # 說清楚之後又說了別的，不確定有沒有改變；模型的判斷不同時要再問一次。
+    doubted: frozenset[str] = frozenset()
 
 
 def _normalize(text: str) -> str:
     text = unicodedata.normalize("NFKC", _INTERFACE_DIRECTIVE.sub("", text))
+    text = text.replace("没", "沒").replace("阿。", "啊。")
+    text = re.sub(r"(?<=[有是])阿(?=$|[,。!?])", "啊", text)
+    text = text.replace("特別照顧津貼", "特照津貼")  # 這裡的「照顧」不是在說誰照顧誰
     text = re.sub(
         r"(?<=[一-鿿])[ \t]+(?=[一-鿿])|(?<=\d)[ \t]+(?=\d)", _GAP, text
     )
@@ -471,6 +518,30 @@ def _read_value(
     raise AssertionError(name)
 
 
+def _parse_aid_clause(tokens: list[tuple[str, re.Match[str]]]) -> list[tuple[str, Any]] | None:
+    """「沒有外籍看護，但有外籍幫傭」：這裡只讀外籍看護，幫傭和補助另外記。"""
+
+    names = [name for name, _ in tokens]
+    if set(names) - {
+        "filler", "gap", "yes", "no", "separator", "reset", "caregiver", "aid",
+    }:  # fmt: skip
+        return None
+    said: set[str] = set()
+    polarity = ""
+    for name in names:
+        if name in {"yes", "no"}:
+            polarity = name
+        elif name == "reset":
+            polarity = ""
+        elif name == "caregiver":
+            said.add(polarity)
+    if not said:
+        return []
+    if len(said) > 1 or "" in said or names[-1] in {"yes", "no"}:
+        return None
+    return [(CAREGIVER_FIELD, said == {"yes"})]
+
+
 def _parse_clause(
     clause: str,
     *,
@@ -485,6 +556,8 @@ def _parse_clause(
         return None
     names = [name for name, _ in tokens]
     present = set(names)
+    if "aid" in present:
+        return _parse_aid_clause(tokens)
     facts: list[tuple[str, Any]] = []
     pending: list[tuple[str, str]] = []  # 還不知道是肯定或否定的身分
     polarity: bool | None = None
@@ -654,6 +727,7 @@ def _parse_sentence(
     sentence = ",".join(clauses)
     corrects = any(_CORRECTION_CLAUSE.fullmatch(clause) for clause in clauses)
     is_polite = False
+    unnamed: set[str] = set()
     spoken = 0
     for clause in clauses:
         if _is_harmless(clause):
@@ -674,9 +748,16 @@ def _parse_sentence(
             need_known = need_known or any(name == NEED_FIELD for name, _ in parsed)
             continue
         if _is_bare_answer(clause):
-            result.unclear |= asked
+            unnamed |= asked  # 同一句已經說出值的欄位不受影響
             continue
         topics = _topics(clause)
+        if (
+            topics <= _AID_TOPICS | {DURATION_FIELD}  # 「下個月會請外籍幫傭」
+            and not _MORE_THAN_AID.search(clause)
+            and has_reading(clause)
+        ):
+            spoken += 1  # 「外籍幫傭回國了」「她不領老人津貼」：另外記在 aids
+            continue
         if (
             CMS_FIELD in topics
             and _CMS_NOT_YET.search(clause)
@@ -705,6 +786,7 @@ def _parse_sentence(
         ):
             result.lost = True
 
+    result.unclear |= unnamed - {name for name, _ in facts}
     is_hypothetical = is_question and not _is_harmless(clauses[-1])
     if is_hypothetical and not re.search(r"\d", clauses[-1]):
         result.lost, dropped = False, True  # 「要等多久？」沒有改變任何資料
@@ -722,6 +804,12 @@ def _parse_sentence(
     else:
         result.facts = [item for item in facts if item[0] not in result.unclear]
     return result
+
+
+def _has_other_topic(clause: str) -> bool:
+    """在說年齡、等級、費用這些事；只說多久不算，「做了三年」可能在說看護。"""
+
+    return bool(_topics(clause) - {CAREGIVER_FIELD, DURATION_FIELD})
 
 
 def _topics(text: str) -> set[str]:
@@ -1000,6 +1088,14 @@ def _read(
     is_confirmed: bool = False,
     prefer: str | None = None,
 ) -> CaseFacts:
+    is_money_asked = ALLOWANCE_ASKED in asked
+    is_quota_asked = bool(asked & {QUOTA_ASKED, LEGACY_QUOTA_ASKED})
+    is_legacy_asked = LEGACY_QUOTA_ASKED in asked
+    asked = asked - {ALLOWANCE_ASKED, QUOTA_ASKED, LEGACY_QUOTA_ASKED}
+    nothing_asked = not (asked or is_money_asked or is_quota_asked)
+    normalized = _OLD_NAME.sub("第二類", forget_who_receives(normalized))
+    # 「一般戶 沒有」「第三類、有」：前半是類別，後半在回答看護。
+    normalized = re.sub(r"(一般戶|低收入戶|[一二三123]類)[␠、](?=都?[有沒無])", r"\1,", normalized)
     said = attribute(
         _sentences(normalized),
         previous.person,
@@ -1015,6 +1111,26 @@ def _read(
     if said.switched:
         previous = CaseFacts(person=said.person)
     certain = dict(previous.certain)
+    aids = dict(previous.aids)
+    is_same = (
+        is_quota_asked and CAREGIVER_FIELD in previous.doubted and is_unchanged(normalized)
+    )
+    is_other_unclear = any(aids.get(name, False) is None for name in ("helper", "special"))
+    if is_quota_asked and CAREGIVER_FIELD in previous.doubted and not is_same:
+        # 和模型的判斷不同才會問到這一題；答案以這一則為準。
+        aids.update(
+            {
+                name: None for name in ("caregiver", "helper", "special", "any")
+                if name in aids and not (name == "special" and aids[name] is False)
+                and not (name == "caregiver" and aids[name] is False and is_other_unclear)
+            }
+        )  # fmt: skip
+        certain.pop(CAREGIVER_FIELD, None)
+    was_merged = any(aids.get(name, False) is not False for name in ("helper", "special", "any"))
+    if was_merged:  # 先還原成只講外籍看護的答案，讀完再合併
+        certain.pop(CAREGIVER_FIELD, None)
+        if aids.get("caregiver") is not None:
+            certain[CAREGIVER_FIELD] = aids["caregiver"]
     stated: Facts = {}
     withdrawn: Facts = {}
     retracted: set[str] = set()
@@ -1022,7 +1138,9 @@ def _read(
     need_known = previous.need_known
     # 「第一類」也可能是身心障礙證明的類別；剛問過福利身分時才確定是在回答它。
     other_class = bool(
-        _OTHER_CLASS_CONTEXT.search(_NEGATED_CLAUSE.sub("", normalized))
+        _OTHER_CLASS_CONTEXT.search(
+            _NEGATED_CLAUSE.sub("", ALLOWANCE_NAME.sub("", normalized))
+        )
     )
     has_certificate = (
         certain.get("has_disability_certificate") is True and WELFARE_FIELD not in asked
@@ -1040,7 +1158,8 @@ def _read(
         if sentence.lost:
             certain.clear()
         for name in sentence.unclear:
-            certain.pop(name, None)
+            if not (name in stated and all(_is_bare_answer(clause) for clause in clauses)):
+                certain.pop(name, None)
         for name in sentence.withdrawn:
             stated.pop(name, None)
             certain.pop(name, None)
@@ -1071,6 +1190,108 @@ def _read(
         need_known = not sentence.lost and (
             need_known or any(name == NEED_FIELD for name, _ in sentence.facts)
         )
+
+    told = {} if stated.get(CAREGIVER_FIELD) is None else {"caregiver": stated[CAREGIVER_FIELD]}
+    if stated.get(CAREGIVER_FIELD) is None:
+        if certain.get(CAREGIVER_FIELD) is not None:
+            aids["caregiver"] = certain[CAREGIVER_FIELD]
+        elif CAREGIVER_FIELD in retracted and "caregiver" in aids:
+            aids["caregiver"] = None
+    aids = read_aids(
+        said.sentences,
+        aids,
+        hints=said.hints,
+        quota_asked=is_quota_asked,
+        is_legacy_question=is_legacy_asked,
+        nothing_asked=nothing_asked,
+        money_asked=is_money_asked or WELFARE_FIELD in asked,
+        is_money_question=is_money_asked,
+        special_pending=previous.aids.get("special", False) is None,
+    )
+    fresh = {**read_aids(said.sentences, {}, hints=said.hints), **told}  # 只看這一則
+    if (
+        fresh.get("helper")
+        and "caregiver" not in fresh
+        and aids.get("caregiver")
+        and not re.search(r"[也還另又]", normalized)
+    ):
+        aids["caregiver"] = None  # 「其實是外籍幫傭」：先前說的看護可能就是這一位
+    if not said.others:
+        # 特別照顧津貼發給照顧者；不管句子在說誰，都和這位長輩的額度有關。
+        aids = read_aids(_sentences(normalized), aids, only=frozenset({"special"}))
+        fresh = read_aids(_sentences(normalized), fresh, only=frozenset({"special"}))
+    forget_what_changed(
+        normalized,
+        aids,
+        previous.aids,
+        _has_other_topic,
+        quota_asked=is_quota_asked,
+        nothing_asked=nothing_asked,
+    )
+    if (
+        not said.others
+        and (is_quota_asked or "caregiver" in fresh)
+        and not quota_answer(aids)
+        and "special" not in fresh
+        and mentions_unknown_allowance(normalized)
+    ):
+        aids["special"] = None
+    is_filled_in = is_quota_asked and not is_same and settle_the_rest(
+        normalized, aids, fresh, previous.aids, previous.person or said.person,
+        is_legacy_question=is_legacy_asked, has_other_topic=_has_other_topic,
+    )  # fmt: skip
+    if stated.get(CAREGIVER_FIELD) is not None and aids.get("caregiver", False) is not None:
+        aids["caregiver"] = stated[CAREGIVER_FIELD]
+    elif CAREGIVER_FIELD in disputed:
+        aids["caregiver"] = None
+    _merge_quota(aids, certain, stated, withdrawn, retracted, was_merged=was_merged)
+    knows_class = (
+        previous.certain.get(WELFARE_FIELD) is not None or is_money_asked or not has_certificate
+    )
+    if WELFARE_FIELD in asked or aids.get("senior") or knows_class:
+        answer = _answer_welfare(said.sentences, aids, asked, knows_class)
+        if answer is not None and stated.get(WELFARE_FIELD) is None:
+            stated[WELFARE_FIELD] = certain[WELFARE_FIELD] = answer
+            withdrawn.pop(WELFARE_FIELD, None)
+    if any(_GENERAL_FOR_NOW.search(c) for clauses, _ in said.sentences for c in clauses):
+        # 不確定有沒有領，但使用者要先看一般戶的結果。
+        aids = {name: value for name, value in aids.items() if value is not None}
+    _check_household(normalized, aids, certain, stated, withdrawn)
+    ended = allowance_answer(previous.aids) and allowance_answer(aids) is None
+    if stated.get(WELFARE_FIELD) is not None and not ended:
+        aids.pop("recheck", None)
+    elif (
+        certain.get(WELFARE_FIELD) is not None
+        and (
+            (allowance_answer(previous.aids) and not allowance_answer(aids))
+            or (
+                allowance_answer(aids) is not False
+                and allowance_answer(previous.aids) is False
+                and re.search(r"其實|只有|更正|錯", normalized)
+            )
+        )
+    ):
+        # 類別是因為有沒有領津貼才選的；說法變了就重新問。
+        aids["recheck"] = None
+        withdrawn[WELFARE_FIELD] = certain.pop(WELFARE_FIELD)
+        retracted.add(WELFARE_FIELD)
+    if stated.get(WELFARE_FIELD) in {"FIRST", "SECOND"}:
+        # 還不確定有沒有領，但已經選了第一或第二類：不用再問。
+        aids.update({n: True for n in ("disability", "senior") if aids.get(n, False) is None})
+    _merge_allowance(aids, certain, stated, withdrawn, retracted)
+    before = previous.certain.get(WELFARE_FIELD)
+    if (
+        before in {"FIRST", "SECOND"}
+        and allowance_answer(aids)
+        and WELFARE_FIELD not in {*certain, *stated, *withdrawn, *asked}
+        and not {"class", "recheck"} & aids.keys()
+    ):
+        certain[WELFARE_FIELD] = before  # 只是夾了看不懂的話，類別不必重問
+    doubted = _doubted(previous, normalized, fresh, aids, certain, stated, is_quota_asked, said.person)
+    if is_same:
+        doubted -= {CAREGIVER_FIELD}
+    elif is_filled_in and CAREGIVER_FIELD in certain:
+        doubted |= {CAREGIVER_FIELD}
 
     # 先前沒說是誰，現在才說出稱謂，資料又和前面不同：可能是另一位。
     differs = (
@@ -1142,7 +1363,179 @@ def _read(
         seen=seen,
         age=None if AGE_FIELD in withdrawn else stated.get(AGE_FIELD, previous.age),
         person=said.person,
+        aids=aids,
+        doubted=doubted,
     )
+
+
+def _has_topic_besides_welfare(text: str) -> bool:
+    if WELFARE_FIELD in _topics(text) or ALLOWANCE_NAME.search(text):
+        return False  # 「身障生活補助停了」說的是津貼，不是身障證明
+    return _has_other_topic(text)
+
+
+def _doubted(
+    previous: CaseFacts, text: str, fresh: Aids, aids: Aids,
+    certain: Facts, stated: Facts, is_quota_asked: bool, person: str | None,
+) -> frozenset[str]:  # fmt: skip
+    """先前說清楚、這一則又說了別的話的欄位。"""
+
+    doubted = set(previous.doubted)
+    if not is_plain_update(text, _has_other_topic):
+        doubted |= {CAREGIVER_FIELD} & previous.certain.keys()
+    if not is_plain_update(text, _has_topic_besides_welfare):
+        doubted |= {WELFARE_FIELD} & previous.certain.keys()
+    answer = quota_answer(aids)
+    is_new = answer != quota_answer(previous.aids)
+    if settles_quota(
+        text, fresh, answer, is_quota_asked, previous.person or person, _has_other_topic,
+        reverses=not is_quota_asked and (
+            any(
+                previous.aids.get(name) is (not value)
+                for name, value in fresh.items() if isinstance(value, bool)
+            )
+            # 說過沒有看護，又問「有外籍幫傭，可以補助多少？」；「這樣可以補助多少」說的才是現況。
+            or (is_new and CAREGIVER_FIELD in previous.certain and "這樣" not in text)
+        ),
+    ) or leaves_quota_alone(text, aids, _has_other_topic) or (
+        previous.aids.get("helper", False) is None
+        and bool(aids.get("helper"))
+        and names_only_the_nationality(text)  # 「有請幫傭」之後回答「印尼人」
+    ):
+        doubted.discard(CAREGIVER_FIELD)
+    elif is_new or is_quota_asked or fresh.get("caregiver") is not None:
+        doubted.add(CAREGIVER_FIELD)  # 讀出了答案，但還說了別的：和模型一致才用
+    if stated.get(WELFARE_FIELD) is not None or (is_quota_asked and is_bare_answer(text)):
+        doubted.discard(WELFARE_FIELD)
+    if allowance_answer(aids) and re.search(r"每個?月|千|\d{4}", text) and not re.search(r"費|預[算計]|額度|花", text):
+        doubted |= {WELFARE_FIELD}  # 「是每月四千多元的」：可能在說津貼是哪一級
+    kept = doubted & certain.keys()
+    if answer is None and CAREGIVER_FIELD in doubted and is_quota_asked and not is_bare_answer(text):
+        kept.add(CAREGIVER_FIELD)  # 舊制不看幫傭，會在 _apply_legacy_quota 得到答案
+    return frozenset(kept)
+
+
+def _merge_quota(
+    aids: Aids, certain: Facts, stated: Facts, withdrawn: Facts, retracted: set[str],
+    *, was_merged: bool,
+) -> None:  # fmt: skip
+    """外籍看護、外籍幫傭或特別照顧津貼，有任何一項，額度就是 30%。"""
+
+    answer = quota_answer(aids)
+    if answer is None:
+        certain.pop(CAREGIVER_FIELD, None)
+        stated.pop(CAREGIVER_FIELD, None)
+        withdrawn[CAREGIVER_FIELD] = None
+    elif answer:
+        stated[CAREGIVER_FIELD] = certain[CAREGIVER_FIELD] = True
+        withdrawn.pop(CAREGIVER_FIELD, None)
+    elif "caregiver" in aids:
+        if certain.get(CAREGIVER_FIELD) is not False or was_merged:
+            stated[CAREGIVER_FIELD] = False
+        certain[CAREGIVER_FIELD] = False
+        withdrawn.pop(CAREGIVER_FIELD, None)
+    elif was_merged:
+        withdrawn.setdefault(CAREGIVER_FIELD, None)
+        retracted.add(CAREGIVER_FIELD)
+
+
+_GENERAL_FOR_NOW = re.compile(r"先[用以按]一般戶")
+_NO_WELFARE_STATUS = re.compile(
+    r"(?:我們?|他|她|家裡)?(?:以上|這些)?(?:都|全部?|皆)(?:沒有?|無|非)(?:這些|任何|相關)*"
+    r"(?:證明|身[分份]|資格|補助|津貼)?[了喔的]?"
+    r"|(?:我們?|他|她|家裡)?(?:沒有?|無)(?:這些|任何|相關)+(?:證明|身[分份]|資格|補助|津貼)?[了喔的]?"
+)
+_HIGHER_OR_LOWER = re.compile(
+    r"(?:是|領的?|金額|應該|屬於)*(?:比較|較|比)?(高|低)(?:的|一點)*(?:那)?[一1]?(?:級|個|種)?的?"
+)
+_CLASS_ONLY = re.compile(
+    rf"(?>(?:{PERSON})|我們?|她|他|那|就|應該|所以|屬於|是|選|一樣)*第?([一二三123])類?(?:吧|才對|沒變|沒錯|喔|啦|啊)*"
+)
+
+
+def _answer_welfare(
+    sentences: list[Sentence], aids: Aids, asked: set[str], knows_class: bool
+) -> str | None:
+    """照著問句或說明回答的短答，由程式直接換成類別，不靠模型猜。"""
+
+    allowance = allowance_answer(aids)
+    found: set[str] = set()
+    said = ALLOWANCE_NAME.sub("", ",".join(c for clauses, _ in sentences for c in clauses))
+    status = re.sub(r"低收入?戶?的?證明", "低收", _NEGATED_CLAUSE.sub("", said))
+    if _OTHER_CLASS_CONTEXT.search(status):
+        return None  # 「身障第二類」說的是身心障礙類別
+    # 「中低收入戶，都沒有」：後半句回答的是外籍看護那一題。
+    names_a_status = bool(_EVIDENCE_PATTERNS[WELFARE_FIELD].search(said))
+    for clauses, is_question in sentences:
+        for clause in clauses if not is_question else []:
+            level = _HIGHER_OR_LOWER.fullmatch(clause)
+            if level is not None and allowance is not False:
+                found.add("FIRST" if level[1] == "高" else "SECOND")
+            if WELFARE_FIELD not in asked and not (knows_class and "類" in clause):
+                continue
+            if (
+                _NO_WELFARE_STATUS.fullmatch(clause)
+                and allowance is False
+                and not names_a_status
+            ):
+                found.add("THIRD")
+            elif allowance and re.fullmatch(r"都?不是", clause):
+                found.add("SECOND")
+            elif (number := _CLASS_ONLY.fullmatch(re.sub(r"\([^)]*\)$", "", clause))) and (
+                "類" in clause or asked == {WELFARE_FIELD}
+            ):
+                found.add(_WELFARE_CLASSES[number[1]])
+    return found.pop() if len(found) == 1 else None
+
+
+# 「第二類」以前叫「長照中低收入戶」，寫在一起時說的是同一件事。
+_OLD_NAME = re.compile(r"第[二2]類\(長照中低收入?戶?\)|長照中低收入?戶?\(第[二2]類\)")
+_HOUSEHOLD = re.compile(r"(?<!長照)(?<!長照中)中?低收(?!入?戶?老人)")
+_NOT_HOUSEHOLD = re.compile(r"(?:不|沒|非|無)[^,。;!?]{0,8}$|(?:中低收?|長照)$")
+_OTHER_CLASS_NAMED = re.compile(r"(?<!不是)(?<!不屬於)(?<!非)(?:第[二三23]類|一般戶)")
+
+
+def _check_household(
+    text: str, aids: Aids, certain: Facts, stated: Facts, withdrawn: Facts
+) -> None:
+    """「第二類，她是中低收入戶」：兩種說法對不起來，要問清楚才能算。"""
+
+    named = any(
+        not _NOT_HOUSEHOLD.search(text[: match.start()]) for match in _HOUSEHOLD.finditer(text)
+    )
+    if named and _OTHER_CLASS_NAMED.search(text) and stated.get(WELFARE_FIELD) != "FIRST":
+        aids["class"] = None
+        stated.pop(WELFARE_FIELD, None)
+        certain.pop(WELFARE_FIELD, None)
+        withdrawn[WELFARE_FIELD] = None
+    elif stated.get(WELFARE_FIELD) is not None:
+        aids.pop("class", None)
+    elif "class" in aids and allowance_answer(aids):
+        aids["recheck"] = aids.pop("class")  # 回答有領津貼：改問是哪一級
+
+
+def _merge_allowance(
+    aids: Aids, certain: Facts, stated: Facts, withdrawn: Facts, retracted: set[str]
+) -> None:
+    """領生活津貼或生活補助的人不會是第三類；自己說「一般戶」也要再問。"""
+
+    answer = allowance_answer(aids)
+    claimed = certain.get(WELFARE_FIELD) or stated.get(WELFARE_FIELD)
+    if answer is False:
+        if aids.pop("third", None) and claimed is None:
+            stated[WELFARE_FIELD] = certain[WELFARE_FIELD] = "THIRD"
+            withdrawn.pop(WELFARE_FIELD, None)
+        return
+    if claimed == "THIRD":
+        aids["third"] = True  # 之後說其實沒有領，就回到一般戶
+        certain.pop(WELFARE_FIELD, None)
+        stated.pop(WELFARE_FIELD, None)
+        withdrawn[WELFARE_FIELD] = "THIRD"
+        retracted.add(WELFARE_FIELD)
+    elif claimed is not None:
+        aids.pop("third", None)
+    elif answer is None:
+        withdrawn[WELFARE_FIELD] = None
 
 
 def _join(sentences: list[Sentence]) -> str:
@@ -1170,6 +1563,7 @@ def collect_facts(texts: Iterable[str], start: Facts | None = None) -> Facts:
 
 def _compact(text: str) -> str:
     text = unicodedata.normalize("NFKC", _INTERFACE_DIRECTIVE.sub("", text))
+    text = text.replace("特別照顧津貼", "特照津貼")
     return _CMS_RANGE.sub("", re.sub(r"[ \t]+", "", text).replace("\n", "。"))
 
 
@@ -1191,7 +1585,7 @@ _NOT_NEEDED = re.compile(r"不(?:用|需要|會|要)")
 
 # 「1.否 2.否 3.有 4.否」「否、否、否、否」：依序回答每一項。
 _LISTED_ANSWERS = re.compile(
-    r"(?:[、/(]?\d{0,2}[.、:)]?(?:不是|沒有|是|否|有|無|沒)){2,}"
+    r"(?:[、/(]?\d{0,2}[.、:)]?(?>不是|沒有|是|否|有|無|沒)){2,}+"
 )
 
 
@@ -1201,7 +1595,7 @@ def asked_fields(question: str, labels: dict[str, str]) -> set[str]:
     text = _compact(question)
     asked = {name for name, label in labels.items() if _compact(label) in text}
     is_list = False  # 「請提供以下資料：」後面逐行列出的項目
-    for sentence in re.findall(r"[^。;!?]*[。;!?]?", text):
+    for sentence in re.findall(r"[^。;!?]*[。;!?]?", ALLOWANCE_NAME.sub("", text)):
         if is_list or _REQUEST_CUE.search(sentence):
             asked |= _topics(sentence)
             is_list = is_list or bool(re.search(r":。?$|以下", sentence))
@@ -1231,7 +1625,9 @@ def read_reply(reply: str, asked: set[str]) -> tuple[set[str], set[str]]:
     known = {name for name, pattern in _EVIDENCE_PATTERNS.items() if pattern.search(text)}
     if (
         WELFARE_FIELD in known
-        and _OTHER_CLASS_CONTEXT.search(_NEGATED_CLAUSE.sub("", text))
+        and _OTHER_CLASS_CONTEXT.search(
+            _NEGATED_CLAUSE.sub("", ALLOWANCE_NAME.sub("", text))
+        )
         and not re.search("福利|低收|一般戶|清寒", text)
     ):
         known.discard(WELFARE_FIELD)
@@ -1265,6 +1661,9 @@ def read_reply(reply: str, asked: set[str]) -> tuple[set[str], set[str]]:
 
 
 __all__ = [
+    "ALLOWANCE_ASKED",
+    "LEGACY_QUOTA_ASKED",
+    "QUOTA_ASKED",
     "AGE_FIELD",
     "CAREGIVER_FIELD",
     "CMS_FIELD",

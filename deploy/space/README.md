@@ -8,7 +8,7 @@ python_version: "3.11"
 app_file: app.py
 fullWidth: true
 header: mini
-short_description: 可稽核的台灣長照 2.0 資格初篩與補助試算
+short_description: 可稽核的台灣長照資格初篩與補助試算
 ---
 
 # Space deployment metadata

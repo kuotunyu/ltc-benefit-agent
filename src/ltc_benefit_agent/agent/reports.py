@@ -24,7 +24,9 @@ from ltc_benefit_agent.tools.eligibility import (
 from ltc_benefit_agent.tools.faq_search import FaqSearchResult
 from ltc_benefit_agent.tools.rules import (
     APPLICATION_GUIDE_URL,
-    FOREIGN_CAREGIVER_USAGE_NOTE,
+    FOREIGN_CAREGIVER_CHECK_NOTES,
+    FOREIGN_CAREGIVER_USAGE_NOTES,
+    NOT_ESTIMATED_NOTES,
     RuleVersion,
 )
 
@@ -101,8 +103,8 @@ _RESIDENCE_LABELS = {
 }
 
 _WELFARE_LABELS = {
-    WelfareCategory.FIRST: "第一類（低收入戶）",
-    WelfareCategory.SECOND: "第二類（中低收入戶）",
+    WelfareCategory.FIRST: "第一類（低收入戶、中低收入戶等）",
+    WelfareCategory.SECOND: "第二類（非第一類，但符合領取生活津貼或生活補助的資格）",
     WelfareCategory.THIRD: "第三類（一般戶）",
 }
 
@@ -138,7 +140,7 @@ def _inputs_section(
         rows.extend(
             [
                 ("福利類別", welfare),
-                ("外籍家庭看護", yes_no(has_foreign_caregiver, "有", "沒有")),
+                ("外籍看護等情形", yes_no(has_foreign_caregiver, "有", "沒有")),
                 (
                     "每月預計服務費",
                     unknown if planned_spend is None else _money(planned_spend),
@@ -179,7 +181,12 @@ def _copay_section(result: CopayResult) -> list[str]:
         f"| 合計自付 | {_money(result.total_out_of_pocket)} |",
     ]
     if result.has_foreign_caregiver:
-        lines.extend(["", f"> 外籍家庭看護額度提醒：{FOREIGN_CAREGIVER_USAGE_NOTE}"])
+        usage_note = FOREIGN_CAREGIVER_USAGE_NOTES[result.rule.version]
+        lines.extend(["", f"> 外籍家庭看護額度提醒：{usage_note}"])
+    else:
+        check_note = FOREIGN_CAREGIVER_CHECK_NOTES[result.rule.version]
+        lines.extend(["", f"> 額度提醒：{check_note}"])
+    lines.extend(["", "這份試算的限制：", "", *(f"- {n}" for n in NOT_ESTIMATED_NOTES)])
     return lines
 
 
@@ -197,7 +204,7 @@ def _reference_section(version: RuleVersion) -> list[str]:
             f"| {row.cms_level} | {_money(row.monthly_quota)} | "
             f"{_money(row.foreign_caregiver_adjusted_quota)} |"
         )
-    lines.extend(["", f"> 30% 額度提醒：{FOREIGN_CAREGIVER_USAGE_NOTE}"])
+    lines.extend(["", f"> 30% 額度提醒：{FOREIGN_CAREGIVER_USAGE_NOTES[version]}"])
     return lines
 
 

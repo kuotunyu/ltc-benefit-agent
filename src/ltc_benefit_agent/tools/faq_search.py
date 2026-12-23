@@ -8,7 +8,6 @@ from typing import Any, Protocol, Sequence
 
 from .rules import (
     APPLICATION_GUIDE_URL,
-    CURRENT_COPAY_URL,
     CURRENT_REGULATION_URL,
     LONG_TERM_CARE_ACT_URL,
 )
@@ -38,6 +37,7 @@ class FaqBackendUnavailable(RuntimeError):
 
 
 _CURRENT_DATA_VERSION = "CURRENT_2026_07；查證日 2026-07-22"
+_REVIEWED_DATA_VERSION = "CURRENT_2026_07；2026-12-23 依行政院公報複核"
 _FAQ_CORPUS = (
     _FaqEntry(
         FaqSearchResult(
@@ -81,27 +81,35 @@ _FAQ_CORPUS = (
             title="長期照顧服務申請及給付辦法",
             article="第 10 條",
             excerpt=(
-                "聘僱外國家庭幫傭、家庭看護或中階技術家庭看護等情形，"
-                "照顧及專業服務額度為附表二額度的百分之三十；該額度僅能用於"
-                "附表四居家照顧服務以外之照顧組合。"
+                "聘僱外國人從事家庭幫傭、家庭看護或中階技術家庭看護，或依其他法令不得重複領取"
+                "照顧服務補助者（例如領中低收入老人特別照顧津貼），"
+                "照顧及專業服務額度為附表二額度的百分之三十；該額度用於"
+                "附表四居家照顧服務以外之照顧組合；依附表四，第五級至第八級另可使用到宅沐浴車服務。"
             ),
             url=CURRENT_REGULATION_URL,
-            data_version=_CURRENT_DATA_VERSION,
+            data_version=_REVIEWED_DATA_VERSION,
         ),
-        ("外籍看護", "外看", "家庭看護", "家庭幫傭", "30%", "百分之三十"),
+        (
+            "外籍看護", "外看", "外勞", "移工", "中階技術", "家庭看護", "幫傭", "外傭", "特別照顧津貼", "30%", "百分之三十",
+        ),  # fmt: skip
     ),
     _FaqEntry(
         FaqSearchResult(
             title="長期照顧服務申請及給付辦法",
             article="第 14 條及附表五",
             excerpt=(
+                "第一類是列冊的低收入戶、中低收入戶，或符合領取較高一級中低收入老人生活津貼資格者；"
+                "第二類是非第一類，但符合領取較低一級該津貼或身心障礙者生活補助資格者；其餘是第三類。"
                 "照顧及專業服務部分負擔比率依第一、第二、第三類為 0%、5%、16%；"
                 "部分負擔費用小數點後無條件捨去。"
             ),
-            url=CURRENT_COPAY_URL,
-            data_version=_CURRENT_DATA_VERSION,
+            url=CURRENT_REGULATION_URL,
+            data_version=_REVIEWED_DATA_VERSION,
         ),
-        ("部分負擔", "自付", "低收入", "中低收入", "一般戶", "第一類", "第二類", "第三類"),
+        (
+            "部分負擔", "自付", "低收入", "中低收入", "一般戶", "第一類", "第二類", "第三類",
+            "生活津貼", "生活補助",
+        ),  # fmt: skip
     ),
     _FaqEntry(
         FaqSearchResult(

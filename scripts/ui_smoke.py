@@ -38,7 +38,7 @@ def main() -> None:
         # Gradio 6 會維持 SSR / queue 連線，頁面可能永遠達不到 networkidle；
         # 以 DOM 完成後的產品標題作為可互動就緒條件。
         page.goto(BASE_URL, wait_until="domcontentloaded", timeout=60_000)
-        heading = page.get_by_role("heading", name="長照 2.0 資格與補助初步試算")
+        heading = page.get_by_role("heading", name="長照資格與補助初步試算")
         heading.wait_for(timeout=60_000)
         assert not page.get_by_text(
             "用對話補齊必要資料；資格與金額由確定性工具計算，報告發布前由你確認。",

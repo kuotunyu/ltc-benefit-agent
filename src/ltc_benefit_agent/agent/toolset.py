@@ -121,11 +121,11 @@ def build_tool_bundle(audit: SafeAuditLogger | None = None) -> ToolBundle:
         cms_level: Annotated[int, "必填；只能傳正式 CMS 整數 2 到 8"],
         welfare_category: Annotated[
             WelfareCategoryValue,
-            "必填；第一類／長照低收入戶傳 FIRST、第二類／長照中低收入戶傳 SECOND、第三類／長照一般戶／一般戶傳 THIRD，不可傳數字",
+            "必填；第一類（低收入戶、中低收入戶、長照低收入戶）傳 FIRST、第二類（長照中低收入戶，或非第一類但領有或符合領取身心障礙者生活補助資格）傳 SECOND、第三類／長照一般戶／一般戶傳 THIRD，不可傳數字",
         ],
         has_foreign_caregiver: Annotated[
             bool,
-            "必填且不可省略；有外籍家庭看護傳 true，沒有則明確傳 false",
+            "必填且不可省略；有外籍家庭看護、外籍幫傭（只限現制）或領特別照顧津貼傳 true，沒有則明確傳 false",
         ],
         planned_spend: Annotated[
             int | None,

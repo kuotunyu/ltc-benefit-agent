@@ -517,7 +517,7 @@ input[type="checkbox"] { accent-color: var(--accent) !important; }
 
 HEADER = """
 <div class="app-shell app-header">
-  <h1>長照 2.0 資格與補助初步試算</h1>
+  <h1>長照資格與補助初步試算</h1>
 </div>
 """
 
