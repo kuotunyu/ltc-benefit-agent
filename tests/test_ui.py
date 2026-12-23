@@ -830,6 +830,13 @@ def test_text_is_readable_on_every_surface(selector: str) -> None:
         assert _contrast("#ffffff", palette[button]) >= 4.5
 
 
+def test_visited_links_are_readable_in_light_mode() -> None:
+    palette = _palette(":root")
+    visited = palette.get("--link-text-color-visited", "#3b82f6")  # 沒有指定時是 Gradio 預設的藍色
+    for surface in ("--page", "--surface", "--surface-muted", "--surface-tint"):
+        assert _contrast(visited, palette[surface]) >= 4.5, surface
+
+
 def test_dark_gradio_parts_are_readable() -> None:
     palette = _palette(":root body.dark")
 

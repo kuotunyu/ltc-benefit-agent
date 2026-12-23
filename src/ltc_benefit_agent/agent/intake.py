@@ -21,6 +21,13 @@ from langchain.tools.tool_node import ToolCallRequest
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.types import Command
 
+from ltc_benefit_agent.tools.eligibility import (
+    EligibilityInput,
+    ResidenceStatus,
+    assess_eligibility,
+)
+from ltc_benefit_agent.tools.rules import RuleVersion
+
 from .aids import allowance_answer, quota_answer
 from .literal_facts import (
     ALLOWANCE_ASKED,
@@ -62,6 +69,21 @@ _FIELD_LABELS = {
     "impairment_duration_months": "上述失能或需要協助已持續幾個月",
     "residence_status": "目前住家裡、團體家屋或住宿式機構",
     "official_cms_level": "是否已有照管中心正式核定的長照需要等級（CMS 第 2–8 級；不知道可直接回答不知道）",
+}
+
+# 只用來列出還缺哪些項目；和上面的問句不同字，下一輪才不會把單獨的「沒有」當成在回答整份清單。
+_MISSING_NAMES = {
+    "age": "年齡",
+    "indigenous": "原住民身分",
+    "has_disability_certificate": "身心障礙證明",
+    "has_dementia_diagnosis": "失智診斷",
+    "is_pac_case": "PAC（急性後期照護）",
+    "has_functional_impairment": "日常生活需不需要協助",
+    "impairment_duration_months": "需要協助多久了",
+    "residence_status": "目前住處",
+    WELFARE_FIELD: "福利身分類別",
+    CAREGIVER_FIELD: "外籍看護、外籍幫傭或特別照顧津貼",
+    SPEND_FIELD: "每月預計服務費",
 }
 
 _WORKFLOW_TOOLS = frozenset(
@@ -910,6 +932,10 @@ def _next_question(messages: list[BaseMessage], view: _CaseView) -> str:
     ready, payload = _eligibility_ready(messages, view)
     if not ready:
         return _ask_for_missing(messages, payload or {}, view)
+    return f"資格初篩已完成。{_ask_for_copay(view)}"
+
+
+def _ask_for_copay(view: _CaseView) -> str:
     missing = view.missing_for_copay()
     allowance = allowance_answer(view.facts.aids)
     if WELFARE_FIELD in missing and allowance is None and "class" not in view.facts.aids:
@@ -917,7 +943,7 @@ def _next_question(messages: list[BaseMessage], view: _CaseView) -> str:
     questions = "".join(_copay_question(name, view, allowance) for name in missing)
     if SPEND_FIELD not in missing and view.values.get(SPEND_FIELD) is None:
         questions += "如果知道每月預計的服務費，也請一起說。"
-    return f"資格初篩已完成。要試算部分負擔，還需要知道：{questions}"
+    return f"要試算部分負擔，還需要知道：{questions}"
 
 
 def _repeats_incomplete_check(
@@ -1351,6 +1377,38 @@ def missing_information_followup(state: Any) -> str | None:
     )
 
 
+def turn_limit_followup(state: Any) -> str | None:
+    """這一輪被迫停下時，依目前已知的資料列出還缺的必要項目，並問下一組；不呼叫模型。"""
+
+    messages = _messages_from_state(state)
+    view = _review_case(messages, state)
+    if view.facts.question or _draft_was_declined(messages):
+        return _next_question(messages, view)
+    values = {name: view.values.get(name) for name in _ELIGIBILITY_FIELDS}
+    try:
+        values["residence_status"] = ResidenceStatus(values["residence_status"] or "UNKNOWN")
+        values["rule_version"] = RuleVersion(view.rule_version)
+        for_eligibility = list(assess_eligibility(EligibilityInput(**values)).missing_fields)
+    except (TypeError, ValueError):
+        return None  # 模型填了範圍外的值，無法判斷還缺什麼
+    for_copay = view.missing_for_copay() if values[CMS_FIELD] is not None else []
+    if not for_eligibility and not for_copay:
+        return "目前沒有缺少必要資料，請換個說法再送出一次。"
+    missing = (*for_eligibility, *for_copay)
+    # 使用者談過、但還讀不出確定答案的項目，不能說成沒提供。
+    unclear = [_MISSING_NAMES[name] for name in missing if name in view.evidence]
+    absent = [_MISSING_NAMES[name] for name in missing if name not in view.evidence]
+    listed = f"目前還缺：{'、'.join(absent)}。" if absent else ""
+    if unclear:
+        listed += f"你提過、但還沒能確認：{'、'.join(unclear)}。"
+    question = (
+        _ask_for_missing(messages, {"missing_fields": for_eligibility}, view)
+        if for_eligibility
+        else _ask_for_copay(view)
+    )
+    return f"{listed}{question}"
+
+
 __all__ = [
     "CaseIntakeMiddleware",
     "CaseIntakeState",
@@ -1361,4 +1419,5 @@ __all__ = [
     "explicit_cms_intent",
     "merge_explicit_case_facts",
     "missing_information_followup",
+    "turn_limit_followup",
 ]

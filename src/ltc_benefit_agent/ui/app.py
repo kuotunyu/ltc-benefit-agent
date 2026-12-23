@@ -47,6 +47,7 @@ CSS = """
   --checkbox-label-background-fill-selected: transparent;
   --checkbox-label-border-color-selected: transparent;
   --checkbox-label-text-color-selected: var(--ink);
+  --link-text-color-visited: #6a3fc0;
 }
 /* 系統或瀏覽器設成深色時，Gradio 會在 body 加上 dark，文字變淺色；底色要一起換。 */
 :root body.dark {
