@@ -2556,3 +2556,53 @@ def test_category_and_answer_separated_by_a_space(text: str, quota: str, guess: 
 
     assert "| 部分負擔比率 | 16% |" in _preview(result)
     assert f"| 調整後月額 | NT$ {quota} |" in _preview(result)
+
+
+@pytest.mark.parametrize(
+    ("start", "question", "guess"),
+    [
+        ("一般戶，有外籍看護", "沒有外籍看護，自付多少？", ("THIRD", False)),
+        ("一般戶，有外籍看護", "如果沒有外籍看護，自付多少？", ("THIRD", False)),
+        ("一般戶，沒有外籍看護", "有外籍看護，可以補助多少？", ("THIRD", True)),
+        ("一般戶，沒有外籍看護", "有外籍幫傭，可以補助多少？", ("THIRD", True)),
+        ("一般戶，沒有外籍看護", "中低收入戶，自付多少？", ("FIRST", False)),
+        ("一般戶，沒有外籍看護", "如果是低收入戶呢？", ("FIRST", False)),
+        ("一般戶，沒有外籍看護", "如果現在是低收入戶，自付多少？", ("FIRST", False)),
+        ("一般戶，沒有外籍看護", "如果不是一般戶，是低收入戶，自付多少？", ("FIRST", False)),
+        ("低收入戶，沒有外籍看護", "不是低收入戶的話要付多少？", ("THIRD", False)),
+    ],
+)
+def test_what_if_question_is_asked_back_even_when_the_model_takes_it_as_a_fact(
+    start: str, question: str, guess: tuple[str, bool]
+) -> None:
+    result = _copay_talk(_facts(*guess), start, question)
+
+    assert not result.awaiting_approval
+
+
+@pytest.mark.parametrize(
+    ("texts", "category", "has_caregiver"),
+    [
+        (("一般戶，有外籍看護", "沒有外籍看護，自付多少？", "有"), "THIRD", True),
+        (("一般戶，有外籍看護", "沒有外籍看護，自付多少？", "沒有"), "THIRD", False),
+        (("一般戶，沒有外籍看護", "中低收入戶，自付多少？", "一般戶"), "THIRD", False),
+        (("一般戶，沒有外籍看護", "中低收入戶，自付多少？", "中低收入戶"), "FIRST", False),
+        (("一般戶，有外籍看護", "更正，沒有外籍看護，這樣自付多少？"), "THIRD", False),
+        (("一般戶，沒有外籍看護", "如果是低收入戶呢？", "還是一般戶"), "THIRD", False),
+        (("一般戶，沒有外籍看護", "如果是低收入戶呢？", "我們是一般戶啦，只是好奇"), "THIRD", False),
+        (("一般戶，沒有外籍看護", "如果是低收入戶呢？", "一般戶，自付多少？"), "THIRD", False),
+        (("一般戶，沒有外籍看護", "如果是低收入戶呢？", "不是，只是問問"), "THIRD", False),
+        (("一般戶，沒有外籍看護", "低收入戶，自付多少？", "低收入戶，自付多少？"), "FIRST", False),
+        (("一般戶，沒有外籍看護", "我們拿到中低收入戶證明了，可以補助多少？"), "FIRST", False),
+        (("中低收入戶，沒有外籍看護", "中低收入戶，自付多少？"), "FIRST", False),
+    ],
+)
+def test_the_answer_after_a_what_if_question_is_used(
+    texts: tuple[str, ...], category: str, has_caregiver: bool
+) -> None:
+    result = _copay_talk(_facts(category, has_caregiver), *texts)
+    rate = {"FIRST": "0%", "THIRD": "16%"}[category]
+    quota = REDUCED_QUOTA if has_caregiver else FULL_QUOTA
+
+    assert f"| 部分負擔比率 | {rate} |" in _preview(result)
+    assert f"| 調整後月額 | NT$ {quota} |" in _preview(result)

@@ -415,6 +415,8 @@ class CaseFacts:
     aids: Aids = field(default_factory=dict)
     # 說清楚之後又說了別的，不確定有沒有改變；模型的判斷不同時要再問一次。
     doubted: frozenset[str] = frozenset()
+    # 用問句說了和先前相反的話，多半是假設；不管模型怎麼判斷，都要再問一次。
+    supposed: frozenset[str] = frozenset()
 
 
 def _normalize(text: str) -> str:
@@ -1293,6 +1295,32 @@ def _read(
     elif is_filled_in and CAREGIVER_FIELD in certain:
         doubted |= {CAREGIVER_FIELD}
 
+    is_if = bool(_IF.search(normalized))
+    named = {name for name, names in _CLASS_NAMES.items() if names.search(normalized)}
+    supposed = {
+        name for name in previous.supposed
+        if stated.get(name) is None and not (name == CAREGIVER_FIELD and is_quota_asked)
+    }  # fmt: skip
+    if WELFARE_FIELD in supposed & asked and not is_if:
+        if len(named) == 1 and not _NO_CLASS.search(normalized):
+            stated[WELFARE_FIELD] = certain[WELFARE_FIELD] = next(iter(named))  # 「還是一般戶」
+            withdrawn.pop(WELFARE_FIELD, None)
+            supposed.discard(WELFARE_FIELD)
+        elif not _has_topic_besides_welfare(normalized):
+            supposed.discard(WELFARE_FIELD)  # 「不是，我只是問問」：問過一次了，照一般的方式判斷
+    if _ASKS_ABOUT.search(normalized) and (is_if or not _SAYS_IT_IS_SO.search(normalized)):
+        before, after = quota_answer(previous.aids), quota_answer(aids)
+        if not is_quota_asked and None not in (before, after) and before != after:
+            supposed.add(CAREGIVER_FIELD)
+        known = previous.certain.get(WELFARE_FIELD)
+        if WELFARE_FIELD in asked or known is None:
+            pass
+        elif known in named and is_if and _NO_CLASS.search(normalized):
+            supposed.add(WELFARE_FIELD)  # 「不是低收入戶的話要付多少？」
+        elif certain.get(WELFARE_FIELD) != known and named - {known} and (is_if or known not in named):
+            supposed.add(WELFARE_FIELD)
+    doubted |= supposed
+
     # 先前沒說是誰，現在才說出稱謂，資料又和前面不同：可能是另一位。
     differs = (
         is_first_name
@@ -1365,7 +1393,24 @@ def _read(
         person=said.person,
         aids=aids,
         doubted=doubted,
+        supposed=frozenset(supposed),
     )
+
+
+_CLASS_NAMES = {
+    "FIRST": re.compile(r"低收入?戶?|第?[一1]類"),
+    "SECOND": re.compile(r"第?[二2]類"),
+    "THIRD": re.compile(r"一般戶|第?[三3]類"),
+}
+# 「沒有外籍看護，自付多少？」「如果是低收入戶呢」
+_ASKS_ABOUT = re.compile(r"多少|[嗎呢?？]|怎[麼樣]|差別|差很多")
+# 「更正，沒有外籍看護，這樣自付多少？」「看護離職了，可以補助多少？」說的是現況。
+_SAYS_IT_IS_SO = re.compile(
+    r"更正|其實|錯|改成|換成|這樣|現在|目前|已經|離職|離開|回國|不請了"
+    r"|不對|才對|拿到|核准|通過|忘了說|請到"
+)
+_IF = re.compile(r"如果|假如|假設(?![的性])|要是|萬一|的話")
+_NO_CLASS = re.compile(r"不是|沒有?|不算|未|非")
 
 
 def _has_topic_besides_welfare(text: str) -> bool:

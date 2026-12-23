@@ -34,11 +34,64 @@ CSS = """
   --radius-control: 10px;
   --radius-panel: 12px;
   --shadow-raised: 0 2px 7px rgba(23, 33, 29, .08);
+  --marker: #185a45;
+  --placeholder: #60736b;
+  --danger: #8b2f2f;
+  --danger-line: #b65a5a;
+  --guide-line: #bdd2c9;
+  --guide-fill: linear-gradient(135deg, #f8fbf9 0%, #eaf3ef 100%);
+  --guide-step-line: rgba(170, 191, 182, .72);
+  --guide-step-fill: rgba(255, 255, 255, .76);
   --checkbox-background-color-selected: var(--accent);
   --checkbox-border-color-selected: var(--accent);
   --checkbox-label-background-fill-selected: transparent;
   --checkbox-label-border-color-selected: transparent;
   --checkbox-label-text-color-selected: var(--ink);
+}
+/* 系統或瀏覽器設成深色時，Gradio 會在 body 加上 dark，文字變淺色；底色要一起換。 */
+:root body.dark {
+  color-scheme: dark;
+  --page: #121816;
+  --surface: #1d2623;
+  --surface-muted: #1a2521;
+  --surface-tint: #18201d;
+  --ink: #e8efec;
+  --ink-soft: #b4c4bd;
+  --accent: #2a7a5e;
+  --accent-hover: #226a51;
+  --accent-soft: #234338;
+  --accent-ink: #a5dcc6;
+  --line: #33423c;
+  --line-strong: #4d6259;
+  --focus: #6cc3a2;
+  --shadow-raised: 0 2px 7px rgba(0, 0, 0, .4);
+  --marker: #a5dcc6;
+  --placeholder: #9db0a8;
+  --danger: #f2a7a7;
+  --danger-line: #b65a5a;
+  --guide-line: #3a4d45;
+  --guide-fill: linear-gradient(135deg, #1c2622 0%, #1a2a24 100%);
+  --guide-step-line: rgba(90, 114, 104, .72);
+  --guide-step-fill: rgba(255, 255, 255, .04);
+  --checkbox-background-color-selected: var(--accent);
+  --checkbox-border-color-selected: var(--accent);
+  --checkbox-label-text-color-selected: var(--ink);
+  --body-background-fill: var(--page);
+  --body-text-color: var(--ink);
+  --block-background-fill: var(--surface);
+  --block-title-text-color: var(--ink);
+  --border-color-primary: var(--line);
+  --input-background-fill: var(--surface-tint);
+  --input-border-color: var(--line-strong);
+  --input-border-color-focus: var(--focus);
+  --checkbox-border-color: #7d958a;
+  --background-fill-primary: var(--page);
+  --background-fill-secondary: var(--surface-tint);
+  --color-accent-soft: var(--accent-soft);
+  --link-text-color: #8ec5ff;
+  --link-text-color-hover: #b5d9ff;
+  --link-text-color-active: #b5d9ff;
+  --link-text-color-visited: #c3b5f5;
 }
 .gradio-container {
   min-height: 100vh;
@@ -106,7 +159,7 @@ CSS = """
   line-height: 1.55;
 }
 .how-to li::marker {
-  color: var(--accent);
+  color: var(--marker);
   font-weight: 700;
 }
 .how-to .privacy-line {
@@ -214,9 +267,9 @@ body .options li {
   margin: 0 !important;
   padding: 11px 13px 12px !important;
   overflow: hidden;
-  border: 1px solid #bdd2c9 !important;
+  border: 1px solid var(--guide-line) !important;
   border-radius: var(--radius-panel) !important;
-  background: linear-gradient(135deg, #f8fbf9 0%, #eaf3ef 100%) !important;
+  background: var(--guide-fill) !important;
   box-shadow: 0 1px 3px rgba(23, 33, 29, .05) !important;
 }
 #conversation-guide .prose {
@@ -261,9 +314,9 @@ body .options li {
   min-height: 44px;
   margin: 0 !important;
   padding: 7px 10px 7px 43px;
-  border: 1px solid rgba(170, 191, 182, .72);
+  border: 1px solid var(--guide-step-line);
   border-radius: 9px;
-  background: rgba(255, 255, 255, .76);
+  background: var(--guide-step-fill);
   color: var(--ink);
   font-size: 18px !important;
   line-height: 1.35 !important;
@@ -416,7 +469,7 @@ body .options li {
 }
 .gradio-container textarea::placeholder,
 .gradio-container input::placeholder {
-  color: #60736b !important;
+  color: var(--placeholder) !important;
   opacity: 1 !important;
 }
 .gradio-container button:focus-visible,
@@ -461,7 +514,7 @@ input[type="checkbox"] { accent-color: var(--accent) !important; }
   color: var(--accent-ink) !important;
 }
 #reject-button:disabled { display: none !important; }
-#reject-button { background: transparent !important; color: #8b2f2f !important; border-color: #b65a5a !important; }
+#reject-button { background: transparent !important; color: var(--danger) !important; border-color: var(--danger-line) !important; }
 .status-strip {
   margin: 0;
   padding: 0 2px;
