@@ -551,6 +551,84 @@ def test_turn_limit_message_names_the_missing_item() -> None:
     assert "是否為原住民" in result.latest_text
 
 
+class SearchingModel(CarefulReaderModel):
+    """只會一直查常見問題，從來不做資格檢查的假模型。"""
+
+    def _generate(self, messages: list[BaseMessage], *args: Any, **kwargs: Any) -> ChatResult:
+        self.call_count += 1
+        message = self._tool("faq_search", {"query": "申請流程"})
+        return ChatResult(generations=[ChatGeneration(message=message)])
+
+
+@pytest.mark.parametrize(
+    ("text", "missing", "question"),
+    [
+        (
+            BASE_TURN,
+            "原住民身分、身心障礙證明、失智診斷、PAC（急性後期照護）",
+            "請先補充：是否為原住民",
+        ),
+        (
+            "媽媽 82 歲，洗澡需要協助，住家裡，CMS 4 級",
+            "福利身分類別、外籍看護、外籍幫傭或特別照顧津貼",
+            "要試算部分負擔，還需要知道：福利身分是第一類",
+        ),
+        (
+            "媽媽 82 歲，CMS 4 級，第三類，沒有外籍看護",
+            "目前住處",
+            "請先補充：目前住家裡",
+        ),
+    ],
+)
+def test_turn_limit_message_lists_what_is_missing_without_a_check(
+    text: str, missing: str, question: str
+) -> None:
+    talk = Conversation(SearchingModel())
+
+    result = talk.say(text)
+
+    assert talk.model.call_count == MAX_MODEL_CALLS_PER_TURN
+    assert f"目前還缺：{missing}。{question}" in result.latest_text
+    assert not re.search("60|82|媽媽|爸爸", result.latest_text)  # 只列項目，不重述使用者的資料
+
+
+@pytest.mark.parametrize(
+    ("text", "unclear"),
+    [
+        ("媽媽 82 歲，洗澡需要協助一年，住家裡", "日常生活需不需要協助"),
+        ("媽媽 82 歲，CMS 4 級，住安養機構，第三類", "目前住處"),
+    ],
+)
+def test_turn_limit_message_does_not_call_a_mentioned_item_missing(text: str, unclear: str) -> None:
+    result = Conversation(SearchingModel()).say(text)
+
+    absent, _, mentioned = result.latest_text.partition("你提過、但還沒能確認：")
+    assert unclear in mentioned.split("。")[0]
+    assert unclear not in absent
+
+
+def test_turn_limit_message_does_not_ask_when_nothing_is_missing() -> None:
+    talk = Conversation(SearchingModel())
+
+    result = talk.say(
+        "媽媽 82 歲，洗澡需要協助，已持續 8 個月，住家裡，CMS 4 級，第三類，沒有外籍看護"
+    )
+
+    assert "目前沒有缺少必要資料" in result.latest_text
+    assert "補充" not in result.latest_text
+
+
+def test_short_answer_after_the_turn_limit_only_covers_the_question_asked() -> None:
+    talk = Conversation(SearchingModel())
+    stopped = talk.say("媽媽想申請長照，住家裡")
+    assert "失智診斷" in stopped.latest_text
+
+    result = talk.say("沒有")
+
+    assert "失智診斷" in result.latest_text
+    assert "日常生活需不需要協助" in result.latest_text
+
+
 def test_report_lists_the_values_it_used() -> None:
     known = EligibilityInput(
         age=70,

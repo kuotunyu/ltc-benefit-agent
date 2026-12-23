@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/kuotunyu/ltc-benefit-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/kuotunyu/ltc-benefit-agent/actions/workflows/ci.yml)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
-![Tests](https://img.shields.io/badge/Tests-1836%20passed-success)
+![Tests](https://img.shields.io/badge/Tests-1844%20passed-success)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 > **狀態：Frozen / Portfolio Complete（2026-08-20）** — `v0.2.0` 已完成 current-truth、發布與公開展示驗收；後續只保留官方來源監測、必要安全維護，以及實際使用時發現的錯誤修正（最近一次：2026-12，對話辨識與福利分類）。
@@ -93,7 +93,7 @@ sequenceDiagram
 | **12B 地端基準 Adapter** | 跨模型能力對照基準 | 3 / 20 | **20 / 20** | **13 / 13** | **0 筆** |
 | **雲端歷史基線** | 商業 API 對照組 | 7 / 20 | 基線未重跑 | 12 / 13 | 0 筆 |
 
-*註：1836 項單元與整合測試全數通過，詳細評測細目請參閱 [eval/results/local-models-v3.json](eval/results/local-models-v3.json)。表中成績量測於 2026-07-22 的程式，之後的修改沒有用真實模型重跑；其中 S04、S08 兩題要求第一輪就問到福利身分、外籍看護等項目，而現行程式一次只問一組資料，所以現行版本不能直接沿用這個分數。表中 PII 數字只代表固定診斷集，不代表公開環境的零風險保證。*
+*註：1844 項單元與整合測試全數通過，詳細評測細目請參閱 [eval/results/local-models-v3.json](eval/results/local-models-v3.json)。表中成績量測於 2026-07-22 的程式，之後的修改沒有用真實模型重跑；其中 S04、S08 兩題要求第一輪就問到福利身分、外籍看護等項目，而現行程式一次只問一組資料，所以現行版本不能直接沿用這個分數。表中 PII 數字只代表固定診斷集，不代表公開環境的零風險保證。*
 
 ---
 
@@ -132,7 +132,7 @@ sequenceDiagram
 
 需求：Python 3.11+、`uv`。
 
-### 1. 安裝依賴與執行測試 (1836 passed)
+### 1. 安裝依賴與執行測試 (1844 passed)
 
 ```powershell
 uv sync --locked

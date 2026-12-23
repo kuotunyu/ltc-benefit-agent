@@ -24,7 +24,7 @@ from .intake import (
     CURRENT_WITH_HISTORICAL_COMPARISON_DIRECTIVE,
     explicit_cms_intent,
     legacy_comparison_intent,
-    missing_information_followup,
+    turn_limit_followup,
 )
 
 
@@ -398,7 +398,7 @@ class TurnModelCallLimitMiddleware(ModelCallLimitMiddleware):
     def before_model(self, state: Any, runtime: Any) -> dict[str, Any] | None:
         update = super().before_model(state, runtime)
         if update is not None:
-            followup = missing_information_followup(state)
+            followup = turn_limit_followup(state)
             update["messages"] = [
                 AIMessage(
                     content=f"{_MODEL_CALL_LIMIT_NOTICE}{followup}"

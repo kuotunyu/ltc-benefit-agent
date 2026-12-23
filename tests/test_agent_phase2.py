@@ -40,7 +40,6 @@ from ltc_benefit_agent.agent.toolset import build_tool_bundle
 from ltc_benefit_agent.agent.workflow import (
     CURRENT_WITH_HISTORICAL_COMPARISON_DIRECTIVE,
     MAX_MODEL_CALLS_PER_TURN,
-    MODEL_CALL_LIMIT_MESSAGE,
     _explicit_compare_legacy,
 )
 from ltc_benefit_agent.tools.copay import WelfareCategory
@@ -961,7 +960,12 @@ def test_endless_tool_calls_end_the_turn_with_a_readable_message() -> None:
 
     assert model.call_count == MAX_MODEL_CALLS_PER_TURN
     assert not stopped.awaiting_approval
-    assert stopped.latest_text == MODEL_CALL_LIMIT_MESSAGE
+    assert "處理次數已到上限" in stopped.latest_text
+    # 模型沒有做過資格檢查，也要說得出還缺哪些項目。
+    assert (
+        "目前還缺：目前住處、日常生活需不需要協助、需要協助多久了、年齡、"
+        "身心障礙證明、失智診斷、PAC（急性後期照護）。"
+    ) in stopped.latest_text
 
     # 上限以單輪計算，下一輪可以繼續同一段對話。
     service.send_message("thread-endless", "再查一次")
