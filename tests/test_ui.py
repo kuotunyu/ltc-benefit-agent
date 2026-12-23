@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import re
 import runpy
 import socket
 import subprocess
@@ -785,3 +786,69 @@ def test_port_check_never_closes_existing_listener() -> None:
         with pytest.raises(RuntimeError, match="已被占用"):
             ensure_port_available("127.0.0.1", port)
         assert listener.fileno() >= 0
+
+
+def _palette(selector: str) -> dict[str, str]:
+    block = CSS.split(f"\n{selector} {{\n", 1)[1].split("\n}", 1)[0]
+    return dict(re.findall(r"^  (--[\w-]+): (.+);$", block, re.MULTILINE))
+
+
+def _contrast(first: str, second: str) -> float:
+    def luminance(color: str) -> float:
+        channels = [int(color[i : i + 2], 16) / 255 for i in (1, 3, 5)]
+        linear = [c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in channels]
+        return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+    high, low = sorted((luminance(first), luminance(second)), reverse=True)
+    return (high + 0.05) / (low + 0.05)
+
+
+def test_dark_mode_replaces_every_colour() -> None:
+    light, dark = _palette(":root"), _palette(":root body.dark")
+    colours = {name for name, value in light.items() if value.startswith(("#", "rgb", "linear"))}
+
+    assert colours - dark.keys() - {"--shadow-raised"} == set()
+
+
+def test_colours_live_only_in_the_two_palettes() -> None:
+    rest = CSS
+    for selector in (":root", ":root body.dark"):
+        rest = rest.replace(CSS.split(f"\n{selector} {{\n", 1)[1].split("\n}", 1)[0], "")
+
+    assert set(re.findall(r"#[0-9a-f]{6}", rest)) == {"#ffffff"}
+
+
+@pytest.mark.parametrize("selector", [":root", ":root body.dark"])
+def test_text_is_readable_on_every_surface(selector: str) -> None:
+    palette = _palette(selector)
+    for text in ("--ink", "--ink-soft", "--accent-ink", "--marker", "--danger"):
+        for surface in ("--page", "--surface", "--surface-muted", "--surface-tint"):
+            assert _contrast(palette[text], palette[surface]) >= 4.5, (text, surface)
+    for surface in ("--surface", "--surface-tint"):  # 提示文字只出現在輸入框裡
+        assert _contrast(palette["--placeholder"], palette[surface]) >= 4.5
+    for button in ("--accent", "--accent-hover"):
+        assert _contrast("#ffffff", palette[button]) >= 4.5
+
+
+def test_dark_gradio_parts_are_readable() -> None:
+    palette = _palette(":root body.dark")
+
+    def colour(name: str) -> str:
+        value = palette[name]
+        return palette[value[4:-1]] if value.startswith("var(") else value
+
+    surfaces = [
+        colour(f"--{name}")
+        for name in (
+            "body-background-fill", "block-background-fill", "input-background-fill",
+            "background-fill-primary", "background-fill-secondary", "color-accent-soft",
+        )
+    ]  # fmt: skip
+    surfaces += re.findall(r"#[0-9a-f]{6}", palette["--guide-fill"])
+    assert palette["--guide-step-fill"] == "rgba(255, 255, 255, .04)"  # 幾乎不改變底色
+    for surface in surfaces:
+        assert _contrast(colour("--body-text-color"), surface) >= 7
+        assert _contrast(colour("--accent-ink"), surface) >= 4.5
+    for link in ("", "-hover", "-active", "-visited"):
+        for surface in ("--page", "--surface", "--surface-tint"):
+            assert _contrast(palette[f"--link-text-color{link}"], palette[surface]) >= 4.5

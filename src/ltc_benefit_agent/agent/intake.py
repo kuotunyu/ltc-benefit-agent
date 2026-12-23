@@ -258,6 +258,8 @@ class _CaseView:
 
         for name in (*_ELIGIBILITY_FIELDS, *COPAY_FACT_FIELDS):
             value = incoming.get(name)
+            if name in self.facts.supposed:
+                continue
             if name in self.facts.doubted and not _is_missing(name, value):
                 if incoming.get("rule_version") == "LEGACY_2022" and self.facts.aids.get("helper"):
                     continue  # 舊制不看幫傭，那時的「沒有」不能和現在比
@@ -325,7 +327,7 @@ def _review_case(messages: list[BaseMessage], state: Any = None) -> _CaseView:
             # 只看在說這位家人的部分，不把照顧者或別人的資料當根據。
             answered, unsure = read_reply(view.facts.heard, asked)
             answered |= view.facts.stated.keys()
-            view.conflicts.clear()
+            view.conflicts = set(view.facts.supposed)
             view.unsure = (view.unsure - answered) | unsure
             view.evidence = (view.evidence | answered) - unsure
             if SPEND_FIELD in asked - answered:
