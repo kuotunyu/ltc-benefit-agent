@@ -21,7 +21,11 @@ from langchain.tools.tool_node import ToolCallRequest
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langgraph.types import Command
 
+from .aids import allowance_answer, quota_answer
 from .literal_facts import (
+    ALLOWANCE_ASKED,
+    LEGACY_QUOTA_ASKED,
+    QUOTA_ASKED,
     CAREGIVER_FIELD,
     CMS_FIELD,
     COPAY_FACT_FIELDS,
@@ -78,12 +82,23 @@ _LEGACY_VERSION_PATTERN = re.compile(
 _CURRENT_VERSION_PATTERN = re.compile(
     r"CURRENT_2026_07|現制|現行(?:規|制|標|辦)"
     r"|新制(?!的?(?:身障|身心|殘障|手冊|證明|勞保|勞退|退休))"
-    r"|新的?(?:規定|規則|標準|辦法)"
+    r"|新的?(?:規定|規則|標準|辦法|制度)|(?<![\d.])(?:長照\s?)?3\.0(?![\d.])|(?:現在|目前)的?(?:規定|制度|規則|標準|辦法|算法)|(?<!費)[改用回]2026(?!\d|\s*[元塊])"
     r"|2026\s*年?\s*(?:7\s*月)?\s*的?\s*(?:版|規則|規定|制度|標準|辦法|算法)"
 )
+_NOW_RULES = r"(?:現在|目前|現行)的?(?:規定|制度|規則|標準|辦法|算法)"
+_NEW_RULES = r"新的?(?:規定|規則|標準|辦法|制度)|(?<![\d.])(?:長照\s?)?3\.0(?![\d.])"
+_CURRENT_NAMES = rf"現制|新制|2026|{_NOW_RULES}|{_NEW_RULES}"
+# 「現在的規定太嚴，改用2022年的舊制」只是提到現制；「改回現在的規定」才是要換。
+_MENTIONS_NOW = re.compile(rf"(?<![用回看照到成選])(?<!按照)(?:{_NOW_RULES}|{_NEW_RULES})")
+# 看過舊制之後的短句：「那現在的呢」「改用新的」「回到現行的」。
+_BACK_TO_CURRENT = re.compile(
+    r"(?!(?:今年|最新|新|原本)的$)(?:我想(?:知道|看)|想問|那|還是|就|請)*(?:用|照|看|算|改用|改成|改回|換成|換回|回到)?"
+    r"(?:(?:現在|目前|現行|今年|最新|新|原本|2026年?(?:7月)?)的(?:規定|制度|規則)?(?:算|呢|好了|吧|[?？。])*|(?:現在|目前|今年|2026年?)(?:的話)?(?:呢|(?:實際|到底|總共)?(?:是|要|可以|能)?(?:領|付|用|拿|補助|自付)?多少(?:錢|元|額度)?|怎麼算)[?？。]*|改回來|換回來|改回原本的?|(?:我要|改)?看現在的|我要(?:今年|現在)的|(?:換|改|回)[回到](?:今年|現在)|現在的版本)"
+)
 _DECLINED_VERSION_PATTERN = re.compile(
-    r"(?:不要|不用|不看|不必|別用|別管|不想|不需要|不是要|沒有要|取消)[^，,。；;\n]{0,4}(舊制|現制|2022|2026)"
-    r"|(舊制|現制|2022|2026)[^，,。；;\n]{0,4}(?:不用|不要|不看|不必|不需要|取消|算了)"
+    r"(?:不要|不用|不看|不必|別用|別管|不想|不需要|不是|沒有要|取消)[^，,。；;\n]{0,4}"
+    rf"(舊制|2022|{_CURRENT_NAMES})"
+    rf"|(舊制|2022|{_CURRENT_NAMES})[^，,。；;\n]{{0,4}}(?:不用|不要|不看|不必|不需要|取消|算了)"
 )
 _NO_COMPARISON_PATTERN = re.compile(
     r"(?:不要|不用|不必|不需要|別|不想|取消)[^，,。；;\n]{0,4}(?:比較|並列|對照|舊制|2022)"
@@ -115,16 +130,54 @@ _CONCLUSION_SENTENCE = re.compile(r"符合|資格|條件|(?:可以?|能|無法)�
 _CONDITIONAL_SENTENCE = re.compile(r"是否|影響|會不會|能不能")
 _COPAY_UNSURE_HELP = {
     WELFARE_FIELD: (
-        "不確定福利身分的話：領有低收入戶證明是第一類，中低收入戶證明是第二類，都沒有就是"
-        "第三類（一般戶）。可以向戶籍地公所或 1966 長照專線確認；想先看一般戶的結果，"
+        "不確定福利身分的話：有低收入戶或中低收入戶證明，是第一類；沒有這兩種證明，但領有或符合領取"
+        "身心障礙者生活補助的資格，是第二類；領中低收入老人生活津貼的，金額較高的那一級是第一類，較低的是第二類；"
+        "都沒有就是第三類（一般戶）。可以向戶籍地公所或 1966 長照專線確認；想先看一般戶的結果，"
         "請回答「先用一般戶算」。"
     ),
-    CAREGIVER_FIELD: "有沒有聘請外籍看護會影響可用額度，確認後請回答「有」或「沒有」。",
+    CAREGIVER_FIELD: (
+        "有沒有聘請外籍看護或外籍幫傭，或家人因照顧長輩而領中低收入老人特別照顧津貼，會影響可用額度；確認後，"
+        "有任何一項請回答「有」，都沒有請回答「沒有」。"
+    ),
 }
+_ALLOWANCE_CONFIRM = (
+    "目前有沒有領「中低收入老人生活津貼」或「身心障礙者生活補助」，或已確認符合資格？有的話請回答"
+    "「有領」，都沒有請回答「沒有領」；不確定的話，可以回答「先用一般戶算」。"
+)
+_ALLOWANCE_FOLLOWUP = (
+    "有領生活津貼、生活補助或特別照顧津貼，就不會是第三類（一般戶）。有低收入戶或中低收入戶證明，或"
+    "領的老人生活津貼是金額較高的那一級，請回答「第一類」；都不是的話，請回答「第二類」。"
+    "其實沒有領、也不符合資格的話，請回答「沒有領」。"
+)
+_CLASS_CONFLICT = (
+    "你說的類別和身分對不起來：低收入戶、中低收入戶都是第一類，不是第二或第三類。有低收入戶或中低收入戶"
+    "證明，或領的中低收入老人生活津貼是金額較高的那一級，請回答「第一類」；是「長照中低收入戶」、領金額"
+    "較低那一級的老人生活津貼，或符合身心障礙者生活補助的資格，請回答「第二類」；以上都不是，請回答"
+    "「第三類」。"
+)
+_LEGACY_CAREGIVER_QUESTION = (
+    "有沒有聘請外籍家庭看護工，或家人因照顧長輩而領有相同性質的補助（例如中低收入老人特別照顧津貼）？2022 舊制下，只聘"
+    "外籍幫傭不算；"
+    "有請回答「有」，都沒有請回答「沒有」。"
+)
 _COPAY_FOLLOWUP_LABELS = {
-    WELFARE_FIELD: "福利身分是第一類（低收入戶）、第二類（中低收入戶）還是第三類（一般戶）？",
-    CAREGIVER_FIELD: "家裡有沒有聘請外籍看護？",
+    WELFARE_FIELD: (
+        "福利身分是第一類（低收入戶、中低收入戶）、第二類（沒有前面的證明，但領有或符合領取身心障礙者生活補助的資格）"
+        "還是第三類（一般戶）？有領中低收入老人生活津貼的話，請一起說。"
+    ),
+    CAREGIVER_FIELD: (
+        "有沒有聘請外籍看護或外籍幫傭，或家人因照顧長輩而領中低收入老人特別照顧津貼？有任何一項請回答「有」。"
+    ),
     SPEND_FIELD: "每月預計的服務費總共是多少元？",
+}
+
+
+# 問過哪一題，才知道單獨的「有」「沒有」在回答什麼。
+_QUESTION_MARKS = {
+    _ALLOWANCE_CONFIRM: ALLOWANCE_ASKED,
+    _COPAY_FOLLOWUP_LABELS[CAREGIVER_FIELD]: QUOTA_ASKED,
+    _COPAY_UNSURE_HELP[CAREGIVER_FIELD]: QUOTA_ASKED,
+    _LEGACY_CAREGIVER_QUESTION: LEGACY_QUOTA_ASKED,
 }
 
 
@@ -178,24 +231,48 @@ class _CaseView:
     # 使用者說過不對的值；模型再填同一個值也不採用。
     rejected: dict[str, Any] = field(default_factory=dict)
     rule_version: str = "CURRENT_2026_07"
+    # 使用者說過，但後來的話可能改了它，模型的判斷也不同：要再問。
+    conflicts: set[str] = field(default_factory=set)
 
     @property
     def values(self) -> dict[str, Any]:
-        return {**self.known, **self.facts.certain}
+        values = {**self.known, **self.facts.certain}
+        return {name: value for name, value in values.items() if name not in self.conflicts}
 
     @property
     def cms_is_unknown(self) -> bool:
         return self.values.get(CMS_FIELD, 0) is None
+
+    def _is_unsettled(self, name: str) -> bool:
+        """領津貼的人是第一或第二類、幫傭是不是外籍，都要使用者回答，不能由模型決定。"""
+
+        if name == CAREGIVER_FIELD:
+            return quota_answer(self.facts.aids) is None
+        return name == WELFARE_FIELD and (
+            bool({"class", "recheck"} & self.facts.aids.keys())
+            or allowance_answer(self.facts.aids) is not False
+        )
 
     def accept(self, incoming: dict[str, Any]) -> None:
         """採用模型填的值；沒有根據的不收，使用者明確說過的不改。"""
 
         for name in (*_ELIGIBILITY_FIELDS, *COPAY_FACT_FIELDS):
             value = incoming.get(name)
+            if name in self.facts.doubted and not _is_missing(name, value):
+                if incoming.get("rule_version") == "LEGACY_2022" and self.facts.aids.get("helper"):
+                    continue  # 舊制不看幫傭，那時的「沒有」不能和現在比
+                if value == self.facts.certain.get(name):
+                    self.conflicts.discard(name)
+                    self.facts = replace(self.facts, doubted=self.facts.doubted - {name})
+                else:
+                    self.conflicts.add(name)
+                    self.known.pop(name, None)
+                continue
             if (
                 name in self.evidence
                 and name not in self.facts.certain
                 and not _is_missing(name, value)
+                and not self._is_unsettled(name)
                 and (name not in self.rejected or self.rejected[name] != value)
             ):
                 self.known[name] = value
@@ -232,7 +309,11 @@ def _review_case(messages: list[BaseMessage], state: Any = None) -> _CaseView:
         text = _message_text(message)
         if isinstance(message, HumanMessage):
             asked = asked_fields(question, _FIELD_LABELS)
-            view.facts = read_message(view.facts, text, asked=asked)
+            view.facts = read_message(
+                view.facts,
+                text,
+                asked=asked | {mark for text_, mark in _QUESTION_MARKS.items() if text_ in question},
+            )
             if view.facts.switched_person:
                 view.known.clear()
                 view.evidence.clear()
@@ -244,17 +325,26 @@ def _review_case(messages: list[BaseMessage], state: Any = None) -> _CaseView:
             # 只看在說這位家人的部分，不把照顧者或別人的資料當根據。
             answered, unsure = read_reply(view.facts.heard, asked)
             answered |= view.facts.stated.keys()
+            view.conflicts.clear()
             view.unsure = (view.unsure - answered) | unsure
             view.evidence = (view.evidence | answered) - unsure
             if SPEND_FIELD in asked - answered:
                 view.evidence.discard(SPEND_FIELD)  # 問過了沒答，就當作沒有金額
             for name in answered - view.facts.withdrawn.keys():
                 view.rejected.pop(name, None)
+            level = view.rejected.get(CMS_FIELD)
+            if level is not None and "不是" not in text and re.search(rf"{level}\s*級", text):
+                view.rejected.pop(CMS_FIELD)  # 「改回4級」
             for name, value in view.facts.withdrawn.items():
                 previous = view.known.pop(name, None)
                 if name in view.facts.retracted and (value, previous) != (None, None):
                     view.rejected[name] = previous if value is None else value
+            for name in {WELFARE_FIELD, CAREGIVER_FIELD} & unsure - view.facts.certain.keys():
+                view.known.pop(name, None)  # 這一則說不確定，先前的答案也不能直接用
             view.known.update(view.facts.stated)
+            for name in (WELFARE_FIELD, CAREGIVER_FIELD):
+                if name in view.known and view._is_unsettled(name) and name not in view.facts.certain:
+                    view.known.pop(name)
             if CMS_FIELD not in view.facts.stated:
                 if CMS_FIELD in answered and view.cms_is_unknown:
                     view.known.pop(CMS_FIELD)  # 先前說不知道，這次說了等級
@@ -283,7 +373,35 @@ def _review_case(messages: list[BaseMessage], state: Any = None) -> _CaseView:
         view.facts = replace(
             view.facts, certain={**view.facts.certain, **remembered}
         )
+    _apply_legacy_quota(view)
     return view
+
+
+def _apply_legacy_quota(view: _CaseView) -> None:
+    """舊制第 10 條沒有列外籍幫傭，只看外籍家庭看護工和特別照顧津貼。"""
+
+    aids = view.facts.aids
+    if view.rule_version != "LEGACY_2022" or aids.get("caregiver") or aids.get("special"):
+        return
+    certain = dict(view.facts.certain)
+    if aids.get("any"):
+        # 先前只回答「有」，不知道是看護還是幫傭；舊制要分清楚。
+        certain.pop(CAREGIVER_FIELD, None)
+        view.known.pop(CAREGIVER_FIELD, None)
+        view.facts = replace(view.facts, certain=certain, aids={**aids, "any": None})
+    elif "helper" in aids and aids.get("caregiver", False) is None:
+        # 不確定先前說的看護是不是就是這位幫傭：舊制要問清楚。
+        rest = {name: value for name, value in aids.items() if name != "helper"}
+        certain.pop(CAREGIVER_FIELD, None)
+        view.known.pop(CAREGIVER_FIELD, None)
+        view.facts = replace(view.facts, certain=certain, aids=rest)
+    elif "helper" in aids and aids.get("special", False) is False:
+        certain[CAREGIVER_FIELD] = False
+        rest = {name: value for name, value in aids.items() if name != "helper"}
+        doubted = view.facts.doubted
+        if aids["helper"]:
+            doubted -= {CAREGIVER_FIELD}  # 模型可能仍把幫傭當成有
+        view.facts = replace(view.facts, certain=certain, aids=rest, doubted=doubted)
 
 
 def _desired_rule_version(messages: list[BaseMessage]) -> str:
@@ -298,6 +416,7 @@ def _desired_rule_version(messages: list[BaseMessage]) -> str:
 
 
 def _rule_version_intent(text: str) -> str | None:
+    text = re.sub(r"\s+", " ", text)  # 一長串空白會讓下面的規則變慢
     declined = _DECLINED_VERSION_PATTERN.search(text)
     text = _DECLINED_VERSION_PATTERN.sub("", text)
     legacy = bool(_LEGACY_VERSION_PATTERN.search(text))
@@ -305,7 +424,9 @@ def _rule_version_intent(text: str) -> str | None:
         "舊制", "2022"
     } and not legacy:
         return "CURRENT_2026_07"
-    if _CURRENT_VERSION_PATTERN.search(text) or (
+    if legacy and not _COMPARE_PATTERN.search(text):
+        text = _MENTIONS_NOW.sub("", text)
+    if _BACK_TO_CURRENT.fullmatch(re.sub(r"^(?:(?:好[的了]?|謝謝|OK|所以|這樣|請問|那|如果(?:是)?|若是)[，,。 ]*)+", "", text.strip())) or _CURRENT_VERSION_PATTERN.search(text) or (
         legacy
         and _COMPARE_PATTERN.search(text)
         and not _NO_COMPARISON_PATTERN.search(text)
@@ -506,6 +627,8 @@ def _plan_tool_call(
         view.accept(args)
     elif name == "copay_estimate":
         view.accept({key: args.get(key) for key in COPAY_FACT_FIELDS})
+    elif name == "build_report_draft":
+        view.accept({key: args.get(key) for key in view.facts.doubted})  # 只用來核對
 
     turn = _current_turn(messages)
     ready, payload = _eligibility_ready(messages, view)
@@ -587,6 +710,7 @@ def _guard_tool_call(request: ToolCallRequest) -> ToolCallRequest | ToolMessage:
         )
 
     if name == "build_report_draft":
+        view.accept({key: args.get(key) for key in view.facts.doubted})
         ready, payload = _eligibility_ready(messages, view)
         if not ready or payload is None:
             return _blocked_message(
@@ -762,6 +886,18 @@ def _explanation(messages: list[BaseMessage], reply: str) -> str:
     return "".join(kept)
 
 
+def _copay_question(name: str, view: _CaseView, allowance: bool | None) -> str:
+    if name == WELFARE_FIELD and "class" in view.facts.aids:
+        return _CLASS_CONFLICT
+    if name == WELFARE_FIELD and allowance is not False:
+        return _ALLOWANCE_FOLLOWUP if allowance else _ALLOWANCE_CONFIRM
+    if name == CAREGIVER_FIELD and view.rule_version == "LEGACY_2022":
+        return _LEGACY_CAREGIVER_QUESTION
+    if name in view.unsure:
+        return _COPAY_UNSURE_HELP.get(name, _COPAY_FOLLOWUP_LABELS[name])
+    return _COPAY_FOLLOWUP_LABELS[name]
+
+
 def _next_question(messages: list[BaseMessage], view: _CaseView) -> str:
     """工具還不能執行時，要問使用者的下一件事。"""
 
@@ -773,12 +909,10 @@ def _next_question(messages: list[BaseMessage], view: _CaseView) -> str:
     if not ready:
         return _ask_for_missing(messages, payload or {}, view)
     missing = view.missing_for_copay()
-    questions = "".join(
-        _COPAY_UNSURE_HELP.get(name, _COPAY_FOLLOWUP_LABELS[name])
-        if name in view.unsure
-        else _COPAY_FOLLOWUP_LABELS[name]
-        for name in missing
-    )
+    allowance = allowance_answer(view.facts.aids)
+    if WELFARE_FIELD in missing and allowance is None and "class" not in view.facts.aids:
+        missing = [WELFARE_FIELD]  # 這題只問有沒有，單獨問才分得清「沒有」在答哪一題
+    questions = "".join(_copay_question(name, view, allowance) for name in missing)
     if SPEND_FIELD not in missing and view.values.get(SPEND_FIELD) is None:
         questions += "如果知道每月預計的服務費，也請一起說。"
     return f"資格初篩已完成。要試算部分負擔，還需要知道：{questions}"

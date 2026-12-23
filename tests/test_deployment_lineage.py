@@ -28,7 +28,7 @@ def test_deployment_lineage_records_all_branch_baselines() -> None:
         "2b71b85f25d50567506b73885590f6dec95e088e",
     )
     public_entry_points = (
-        (readme_text, "Tests-972%20passed-success"),
+        (readme_text, "Tests-1810%20passed-success"),
         (
             readme_text,
             "https://github.com/kuotunyu/ltc-benefit-agent/blob/main/docs/deployment-lineage.md",

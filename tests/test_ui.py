@@ -687,7 +687,7 @@ def test_demo_builds_without_loading_a_model() -> None:
         component.get("props", {}).get("label") == "模型模式"
         for component in config["components"]
     )
-    assert "長照 2.0 資格與補助初步試算" in HEADER
+    assert "長照資格與補助初步試算" in HEADER
     assert "資格與金額由確定性工具計算" not in HEADER
     assert "CMS 未知不猜級" not in HEADER
     assert "金額由 Python 計算" not in HEADER
