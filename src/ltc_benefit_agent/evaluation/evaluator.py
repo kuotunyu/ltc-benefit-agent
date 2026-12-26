@@ -24,6 +24,7 @@ class ScenarioTrace:
     hitl_triggered: bool
     searchable_text: str
     error: str | None = None
+    model_completed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
