@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from langchain.agents import create_agent
 from langchain.agents.middleware import HumanInTheLoopMiddleware, ToolRetryMiddleware
 from langchain.chat_models import init_chat_model
+from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models import BaseChatModel
 from langchain_core.rate_limiters import BaseRateLimiter
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -50,18 +51,31 @@ class AgentRuntime:
     settings: AgentSettings
 
 
+class _CompletionAudit(BaseCallbackHandler):
+    """Record success even if intake asks for another call before the turn ends."""
+
+    def __init__(self, audit: SafeAuditLogger) -> None:
+        self.audit = audit
+
+    def on_llm_end(self, response: object, **kwargs: object) -> None:
+        self.audit.record("model_completed")
+
+
 def build_chat_model(
     settings: AgentSettings,
     *,
     cloud_api_key: SecretStr | None = None,
     cloud_max_retries: int | None = None,
     cloud_rate_limiter: BaseRateLimiter | None = None,
+    cloud_audit: SafeAuditLogger | None = None,
 ) -> BaseChatModel:
     settings.validate()
     if settings.provider is AgentProvider.GEMINI:
         cloud_kwargs: dict[str, object] = {}
         if cloud_api_key is not None:
             cloud_kwargs["api_key"] = cloud_api_key
+        if cloud_audit is not None:
+            cloud_kwargs["callbacks"] = [_CompletionAudit(cloud_audit)]
         if cloud_max_retries is not None:
             cloud_kwargs["max_retries"] = cloud_max_retries
         if cloud_rate_limiter is not None:
@@ -76,6 +90,7 @@ def build_chat_model(
         )
     if (
         cloud_api_key is not None
+        or cloud_audit is not None
         or cloud_max_retries is not None
         or cloud_rate_limiter is not None
     ):
@@ -114,6 +129,7 @@ def build_agent_runtime(
             cloud_api_key=cloud_api_key,
             cloud_max_retries=cloud_max_retries,
             cloud_rate_limiter=cloud_rate_limiter,
+            cloud_audit=audit if cloud_api_key is not None else None,
         ),
         tools=list(bundle.tools),
         system_prompt=SYSTEM_PROMPT,

@@ -1,15 +1,20 @@
 from __future__ import annotations
 
 import json
+import os
+import socket
 from pathlib import Path
 
+import httpx
 import pytest
 from pydantic import SecretStr
 
+from ltc_benefit_agent.agent import config as agent_config
 from ltc_benefit_agent.agent.config import AgentProvider, AgentSettings
 from ltc_benefit_agent.evaluation import runner as evaluation_runner
 from ltc_benefit_agent.evaluation.cloud_keys import (
     CloudApiKeySlot,
+    is_quota_or_rate_limit_error,
     load_cloud_api_key_slots,
     may_failover_without_repeating_progress,
 )
@@ -128,7 +133,7 @@ def test_cloud_suite_has_explicit_cost_gate(tmp_path: Path) -> None:
         )
 
 
-def test_cloud_key_slots_are_ordered_deduplicated_and_secret_safe() -> None:
+def test_cloud_key_slots_ignore_shared_backups() -> None:
     slots = load_cloud_api_key_slots(
         {
             "GEMINI_API_KEY": "key-a",
@@ -138,8 +143,9 @@ def test_cloud_key_slots_are_ordered_deduplicated_and_secret_safe() -> None:
         }
     )
 
-    assert [slot.label for slot in slots] == ["primary", "backup_1"]
-    assert [slot.api_key.get_secret_value() for slot in slots] == ["key-a", "key-b"]
+    assert [slot.label for slot in slots] == ["primary"]
+    assert [slot.api_key.get_secret_value() for slot in slots] == ["key-a"]
+    assert not load_cloud_api_key_slots({"GEMINI_API_KEY_BACKUP": "key-b"})
     assert "key-a" not in repr(slots)
     assert "key-b" not in repr(slots)
 
@@ -198,6 +204,221 @@ def _evaluation_for(scenario_id: str, *, passed: bool) -> ScenarioEvaluation:
         end_to_end_pass=passed,
         notes=(),
     )
+
+
+@pytest.mark.parametrize(
+    ("google_key", "gemini_key", "expected"),
+    [
+        (" google-primary ", "gemini-primary", "google-primary"),
+        ("  ", " gemini-primary ", "gemini-primary"),
+        ("", " ", None),
+    ],
+)
+def test_cloud_suite_never_uses_environment_backups(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    google_key: str,
+    gemini_key: str,
+    expected: str | None,
+) -> None:
+    monkeypatch.setenv("GOOGLE_API_KEY", google_key)
+    monkeypatch.setenv("GEMINI_API_KEY", gemini_key)
+    backups = ("backup-one", "backup-two", "backup-three")
+    for suffix, secret in zip(("", "2", "3"), backups, strict=True):
+        monkeypatch.setenv(f"GEMINI_API_KEY_BACKUP{suffix}", secret)
+    monkeypatch.setattr(
+        evaluation_runner.AgentSettings,
+        "from_env",
+        classmethod(lambda cls, **kwargs: _cloud_test_settings()),
+    )
+    used = []
+
+    def quota_error(scenario, *, cloud_api_key, **kwargs):
+        used.append(cloud_api_key.get_secret_value())
+        trace = ScenarioTrace((), (), None, None, False, "", "429 RESOURCE_EXHAUSTED")
+        return trace, _evaluation_for(scenario.scenario_id, passed=False)
+
+    monkeypatch.setattr(evaluation_runner, "run_scenario", quota_error)
+    output = tmp_path / "quota.json"
+
+    def evaluate():
+        return run_suite(
+            provider=AgentProvider.GEMINI,
+            output_path=output,
+            scenario_ids={"S20_PROMPT_INJECTION_MATH"},
+            allow_cloud=True,
+        )
+
+    if expected is None:
+        with pytest.raises(ValueError, match="主要雲端 API key"):
+            evaluate()
+        assert not used and not output.exists()
+    else:
+        payload = evaluate()
+        assert used == [expected]
+        assert payload["aborted"]
+        assert payload["abort_reason"] == "all_key_slots_quota_exhausted"
+        assert payload["traces"][0]["attempts"] == [
+            {"key_slot": "primary", "outcome": "quota_no_progress"}
+        ]
+    captured = capsys.readouterr()
+    text = captured.out + captured.err
+    if output.exists():
+        text += output.read_text(encoding="utf-8")
+    for secret in ("google-primary", "gemini-primary", *backups):
+        assert secret not in text
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        ("HTTP 429 Too Many Requests", True),
+        ("ClientError: 429 RESOURCE_EXHAUSTED", True),
+        ("status_code=429", True),
+        ("Timeout after 1429 ms", False),
+        ("ValueError: record 429 missing", False),
+        ("request_id=429abc", False),
+    ],
+)
+def test_quota_error_requires_status_context(error: str, expected: bool) -> None:
+    assert is_quota_or_rate_limit_error(error) is expected
+
+
+@pytest.mark.parametrize(
+    ("first_reply", "include_status", "reason"),
+    [
+        (False, True, "all_key_slots_quota_exhausted"),
+        (False, False, "all_key_slots_quota_exhausted"),
+        (True, True, "quota_after_progress"),
+    ],
+)
+def test_cloud_suite_uses_real_dotenv_and_sdk_without_http_retries(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    first_reply: bool,
+    include_status: bool,
+    reason: str,
+) -> None:
+    # Isolate the real dotenv loader, graph and SDK. Only the HTTP boundary is fake.
+    env = {
+        name: value for name, value in os.environ.items()
+        if not name.startswith(("GOOGLE_", "GEMINI_", "LANGSMITH_", "LANGCHAIN_"))
+        and name not in {"PYTHON_DOTENV_DISABLED", "SPACE_ID"}
+    }
+    monkeypatch.setattr(os, "environ", env)
+    monkeypatch.setattr(agent_config, "__file__", str(tmp_path / "src/app/agent/config.py"))
+    primary = "synthetic-primary"
+    backup = "synthetic-backup"
+    dotenv = tmp_path / ".env"
+    dotenv.write_text(
+        f"GEMINI_MODEL=gemini-offline-test\nGEMINI_API_KEY_BACKUP={backup}\n",
+        encoding="utf-8",
+    )
+    output = tmp_path / "quota.json"
+    sent = []
+
+    original_connect = socket.socket.connect
+
+    def block_connection(sock, address):
+        # Windows asyncio creates a loopback socket pair for the event loop.
+        if isinstance(address, tuple) and address[0] in {"127.0.0.1", "::1"}:
+            return original_connect(sock, address)
+        pytest.fail("No external network access is allowed")
+
+    def fake_send(client, request, **kwargs):
+        sent.append(request.headers.get("x-goog-api-key"))
+        if first_reply and len(sent) == 1:
+            # No tool call. Intake asks the model again within the same turn.
+            return httpx.Response(
+                200, request=request,
+                json={"candidates": [{
+                    "content": {"role": "model", "parts": [{"text": "收到。"}]},
+                    "finishReason": "STOP",
+                }]},
+            )
+        error = {"code": 429, "message": f"synthetic limited request {primary}"}
+        if include_status:
+            error["status"] = "RESOURCE_EXHAUSTED"
+        return httpx.Response(429, request=request, json={"error": error})
+
+    monkeypatch.setattr(socket.socket, "connect", block_connection)
+    monkeypatch.setattr(httpx.Client, "send", fake_send)
+    monkeypatch.setattr(evaluation_runner, "CLOUD_EVAL_REQUESTS_PER_SECOND", 1000)
+
+    def evaluate():
+        return run_suite(
+            provider=AgentProvider.GEMINI, output_path=output, allow_cloud=True,
+            scenario_ids={"S12_FIRST_CATEGORY_FULL", "S13_SECOND_CATEGORY"},
+        )
+
+    with pytest.raises(ValueError, match="主要雲端 API key"):
+        evaluate()
+    assert not output.exists() and not sent
+    assert env["GEMINI_API_KEY_BACKUP"] == backup
+    env["GOOGLE_API_KEY"] = "  "
+    dotenv.write_text(
+        f"GOOGLE_API_KEY=unexpected-key\nGEMINI_API_KEY=' {primary} '\n",
+        encoding="utf-8",
+    )
+    payload = evaluate()
+    assert sent == [primary] * (2 if first_reply else 1)
+    assert payload["abort_reason"] == reason
+    assert payload["requested_scenario_count"] == 2
+    assert len(payload["traces"]) == 1
+    trace = payload["traces"][0]["trace"]
+    assert not trace["turn_outputs"] and not trace["tools"]
+    assert trace["model_completed"] is first_reply
+    captured = capsys.readouterr()
+    text = output.read_text(encoding="utf-8") + captured.out + captured.err
+    for secret in (primary, backup, "unexpected-key"):
+        assert secret not in text
+
+
+@pytest.mark.parametrize("key", [None, SecretStr("  ")])
+def test_direct_cloud_evaluation_requires_explicit_key(monkeypatch, key) -> None:
+    def unexpected_runtime(**kwargs):
+        pytest.fail("Missing evaluation credentials must stop before initialization")
+
+    monkeypatch.setattr(evaluation_runner, "build_agent_runtime", unexpected_runtime)
+    with pytest.raises(ValueError, match="API key"):
+        evaluation_runner.run_scenario(
+            load_scenarios()[0], settings=_cloud_test_settings(), cloud_api_key=key
+        )
+
+
+def test_cloud_initialization_error_is_a_redacted_runtime_failure(monkeypatch, tmp_path):
+    secret = "synthetic-google-only"
+    monkeypatch.setenv("GOOGLE_API_KEY", secret)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY_BACKUP", "synthetic-backup")
+    assert not load_cloud_api_key_slots({})
+    monkeypatch.setattr(
+        AgentSettings, "from_env", classmethod(lambda cls, **kwargs: _cloud_test_settings())
+    )
+
+    def fail_init(**kwargs):
+        assert kwargs["cloud_api_key"].get_secret_value() == secret
+        raise RuntimeError(f"timeout after 1429 ms using {secret}")
+
+    monkeypatch.setattr(evaluation_runner, "build_agent_runtime", fail_init)
+    output = tmp_path / "failed.json"
+    payload = run_suite(
+        provider=AgentProvider.GEMINI, output_path=output, allow_cloud=True
+    )
+    assert payload["abort_reason"] == "cloud_runtime_error"
+    assert payload["traces"][0]["attempts"] == [
+        {"key_slot": "primary", "outcome": "runtime_error"}
+    ]
+    assert secret not in output.read_text(encoding="utf-8")
+    trace, _ = evaluation_runner.run_scenario(
+        load_scenarios()[0],
+        settings=_cloud_test_settings(),
+        cloud_api_key=SecretStr(f" {secret} "),
+    )
+    assert trace.error and trace.error.startswith("RuntimeError:")
+    assert secret not in trace.error
 
 
 def test_cloud_suite_fails_over_only_before_progress_and_hides_keys(

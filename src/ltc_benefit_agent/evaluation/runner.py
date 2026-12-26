@@ -68,17 +68,23 @@ def run_scenario(
     cloud_api_key: SecretStr | None = None,
     cloud_rate_limiter: BaseRateLimiter | None = None,
 ) -> tuple[ScenarioTrace, Any]:
-    runtime = build_agent_runtime(
-        settings=settings,
-        cloud_api_key=cloud_api_key,
-        cloud_max_retries=0 if cloud_api_key is not None else None,
-        cloud_rate_limiter=cloud_rate_limiter,
-    )
-    service = BenefitAgentService(runtime)
+    if settings.provider is AgentProvider.GEMINI:
+        if cloud_api_key is None or not cloud_api_key.get_secret_value().strip():
+            raise ValueError("雲端評測必須明確指定 API key")
+        cloud_api_key = SecretStr(cloud_api_key.get_secret_value().strip())
+    runtime = None
     outputs: list[str] = []
     pending = None
     error = None
+    final_report = None
     try:
+        runtime = build_agent_runtime(
+            settings=settings,
+            cloud_api_key=cloud_api_key,
+            cloud_max_retries=0 if cloud_api_key is not None else None,
+            cloud_rate_limiter=cloud_rate_limiter,
+        )
+        service = BenefitAgentService(runtime)
         for index, user_turn in enumerate(scenario.user_turns):
             result = service.send_message(f"eval-{scenario.scenario_id}", user_turn)
             outputs.append(result.latest_text)
@@ -86,19 +92,24 @@ def run_scenario(
                 pending = result
                 if index != len(scenario.user_turns) - 1:
                     break
-    except Exception as exc:  # evaluator must record one bad case and continue the suite
-        error = f"{type(exc).__name__}: {redact_text(str(exc))}"
-
-    preview = pending.pending_report_preview if pending is not None else None
-    final_report = None
-    if pending is not None and error is None:
-        try:
+        if pending is not None:
             approved = service.decide(f"eval-{scenario.scenario_id}", "approve")
             final_report = approved.latest_text
-        except Exception as exc:
-            error = f"{type(exc).__name__}: {redact_text(str(exc))}"
+    except Exception as exc:
+        if runtime is None and cloud_api_key is None:
+            raise
+        message = str(exc)
+        if cloud_api_key is not None:
+            message = message.replace(cloud_api_key.get_secret_value(), "[REDACTED]")
+        # The Gemini adapter wraps the SDK error. A response may omit its status text.
+        if cloud_api_key is not None and any(
+            getattr(cause, "code", None) == 429 for cause in (exc, exc.__cause__)
+        ):
+            message = f"HTTP 429 {message}"
+        error = f"{type(exc).__name__}: {redact_text(message)}"
 
-    events = runtime.audit.snapshot()
+    preview = pending.pending_report_preview if pending is not None else None
+    events = runtime.audit.snapshot() if runtime is not None else ()
     trace = ScenarioTrace(
         turn_outputs=tuple(outputs),
         tools=_collect_tool_traces(events),
@@ -109,6 +120,7 @@ def run_scenario(
             [*outputs, preview or "", final_report or "", repr(events)]
         ),
         error=error,
+        model_completed=any(event.event == "model_completed" for event in events),
     )
     return trace, evaluate_trace(scenario, trace)
 
